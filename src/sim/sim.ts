@@ -45,6 +45,11 @@ import {
   EVENT_SKIN_TOKEN_ID, MECH_CHROMAS, classHasSkin, mechChromaItemId, mechChromaSkinIndex,
   rankAllowsMechChroma, rankAllowsSkin, rollSkinRank,
 } from './content/skins';
+import * as tradeHelpers from './trade';
+import * as marketHelpers from './market';
+import * as duelHelpers from './duel';
+import * as dungeonHelpers from './dungeon';
+import * as arenaHelpers from './arena';
 
 const LEASH_DISTANCE = 45;
 const DUNGEON_LEASH_DISTANCE = 70;
@@ -787,8 +792,10 @@ export class Sim {
   arenaQueue2v2: ArenaQueueUnit[] = [];
   arenaQueueFiesta: ArenaQueueUnit[] = []; // 2v2 Fiesta (party mode) queue
   arenaMatches = new Map<number, ArenaMatch>(); // pid -> shared match (both pids)
-  private arenaBusySlots = new Set<number>();
-  private nextArenaMatchId = 1;
+  arenaBusySlots = new Set<number>();
+  nextArenaMatchId = 1;
+  fiestaBotPids: number[] = [];
+  dungeonDoorIds: number[] | null = null;
   // per-player chat token bucket (anti-spam); refilled lazily by sim time
   private chatTokens = new Map<number, { tokens: number; at: number }>();
   // per-player set of opt-in global channels (world, lfg) joined via /join
@@ -1064,16 +1071,11 @@ export class Sim {
     // leave social systems cleanly
     this.removeFromParty(pid, 'has left the party');
     const trade = this.trades.get(pid);
-    if (trade) this.tradeCancel(pid);
+    if (trade) tradeHelpers.tradeCancel(this, pid);
     const duel = this.duels.get(pid);
-    if (duel) this.endDuel(duel, duel.a === pid ? duel.b : duel.a);
-    // arena: leaving the queue is free; disconnecting mid-bout forfeits it
-    this.arenaDequeue(pid);
-    const match = this.arenaMatches.get(pid);
-    if (match) {
-      const team = this.arenaTeamOf(match, pid);
-      this.endArenaMatch(match, team === 'A' ? 'B' : team === 'B' ? 'A' : null, 'forfeit');
-    }
+    if (duel) duelHelpers.endDuel(this, duel, duel.a === pid ? duel.b : duel.a);
+    // arena disconnect cleanup
+    arenaHelpers.cleanUpArenaOnDisconnect(this, pid);
     this.partyInvites.delete(pid);
     this.tradeInvites.delete(pid);
     this.duelInvites.delete(pid);
@@ -8927,56 +8929,15 @@ export class Sim {
   // -------------------------------------------------------------------------
 
   duelRequest(targetPid: number, pid?: number): void {
-    const r = this.resolve(pid);
-    const target = this.players.get(targetPid);
-    const targetE = this.entities.get(targetPid);
-    if (!r || !target || !targetE) return;
-    if (targetPid === r.meta.entityId) return;
-    if (this.entityInDungeon(r.e, 'nythraxis_boss_arena') || this.entityInDungeon(targetE, 'nythraxis_boss_arena')) {
-      this.error(r.meta.entityId, 'You cannot duel in Nythraxis Raid Arena.');
-      return;
-    }
-    if (this.duels.has(r.meta.entityId) || this.duels.has(targetPid)) { this.error(r.meta.entityId, 'A duel is already in progress.'); return; }
-    if (dist2d(r.e.pos, targetE.pos) > 30) { this.error(r.meta.entityId, 'Target is too far away.'); return; }
-    if (this.hasPendingSocialInvite(targetPid)) { this.error(r.meta.entityId, `${target.name} already has a pending invitation.`); return; }
-    this.duelInvites.set(targetPid, { fromPid: r.meta.entityId, expires: this.time + 30 });
-    this.emit({ type: 'duelRequest', fromPid: r.meta.entityId, fromName: r.meta.name, pid: targetPid });
-    this.emit({ type: 'log', text: `You have challenged ${target.name} to a duel.`, color: '#fa6', pid: r.meta.entityId });
+    duelHelpers.duelRequest(this, targetPid, pid);
   }
 
   duelAccept(pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const invite = this.duelInvites.get(r.meta.entityId);
-    if (!invite || invite.expires < this.time) { this.error(r.meta.entityId, 'The challenge has expired.'); return; }
-    this.duelInvites.delete(r.meta.entityId);
-    const other = this.players.get(invite.fromPid);
-    if (!other) return;
-    const otherE = this.entities.get(invite.fromPid);
-    if (!otherE || this.entityInDungeon(r.e, 'nythraxis_boss_arena') || this.entityInDungeon(otherE, 'nythraxis_boss_arena')) {
-      this.error(r.meta.entityId, 'You cannot duel in Nythraxis Raid Arena.');
-      return;
-    }
-    if (this.duels.has(invite.fromPid) || this.duels.has(r.meta.entityId)) {
-      this.error(r.meta.entityId, 'A duel is already in progress.');
-      return;
-    }
-    const duel: DuelState = { a: invite.fromPid, b: r.meta.entityId, state: 'countdown', timer: DUEL_COUNTDOWN };
-    this.duels.set(duel.a, duel);
-    this.duels.set(duel.b, duel);
-    for (const dPid of [duel.a, duel.b]) {
-      this.emit({ type: 'duelCountdown', seconds: DUEL_COUNTDOWN, pid: dPid });
-    }
+    duelHelpers.duelAccept(this, pid);
   }
 
   duelDecline(pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const invite = this.duelInvites.get(r.meta.entityId);
-    this.duelInvites.delete(r.meta.entityId);
-    if (invite) {
-      this.emit({ type: 'log', text: `${r.meta.name} declines your challenge.`, color: '#fa6', pid: invite.fromPid });
-    }
+    duelHelpers.duelDecline(this, pid);
   }
 
   // Persistent social systems (friends / ignore / guilds) require an account
@@ -9000,86 +8961,20 @@ export class Sim {
   guildDisband(): void {}
   searchCharacters(_query: string): Promise<import('../world_api').CharacterSearchResult[]> { return Promise.resolve([]); }
 
-  private updateDuels(): void {
-    const seen = new Set<DuelState>();
-    for (const duel of this.duels.values()) {
-      if (seen.has(duel)) continue;
-      seen.add(duel);
-      const ea = this.entities.get(duel.a);
-      const eb = this.entities.get(duel.b);
-      if (!ea || !eb) { this.endDuel(duel, null); continue; }
-      if (duel.state === 'countdown') {
-        const before = Math.ceil(duel.timer);
-        duel.timer -= DT;
-        const after = Math.ceil(duel.timer);
-        if (after < before && after > 0) {
-          for (const dPid of [duel.a, duel.b]) this.emit({ type: 'duelCountdown', seconds: after, pid: dPid });
-        }
-        if (duel.timer <= 0) {
-          duel.state = 'active';
-          for (const dPid of [duel.a, duel.b]) {
-            this.emit({ type: 'log', text: 'The duel has begun!', color: '#fa6', pid: dPid });
-            this.emit({ type: 'duelStart', pid: dPid });
-          }
-        }
-        continue;
-      }
-      // forfeit by running away or dying to something else
-      if (dist2d(ea.pos, eb.pos) > DUEL_FORFEIT_DISTANCE) {
-        this.endDuel(duel, null);
-      } else if (ea.dead) {
-        this.endDuel(duel, duel.b);
-      } else if (eb.dead) {
-        this.endDuel(duel, duel.a);
-      }
-    }
+  updateDuels(): void {
+    duelHelpers.updateDuels(this);
   }
 
-  private clearAurasFromSource(target: Entity, sourceId: number): void {
-    let statsDirty = false;
-    for (let i = target.auras.length - 1; i >= 0; i--) {
-      const a = target.auras[i];
-      if (a.sourceId !== sourceId) continue;
-      target.auras.splice(i, 1);
-      this.emit({ type: 'aura', targetId: target.id, name: a.name, gained: false });
-      if (a.kind.startsWith('buff') || a.kind.startsWith('form')) statsDirty = true;
-    }
-    if (statsDirty && target.kind === 'player') {
-      const meta = this.players.get(target.id);
-      if (meta) recalcPlayerStats(target, meta.cls, meta.equipment, this.playerMods(meta));
-    }
+  clearAurasFromSource(target: Entity, sourceId: number): void {
+    duelHelpers.clearAurasFromSource(this, target, sourceId);
   }
 
-  // winnerPid null = draw/cancelled
-  private endDuel(duel: DuelState, winnerPid: number | null): void {
-    this.duels.delete(duel.a);
-    this.duels.delete(duel.b);
-    const aMeta = this.players.get(duel.a);
-    const bMeta = this.players.get(duel.b);
-    const ea = this.entities.get(duel.a);
-    const eb = this.entities.get(duel.b);
-    // stop the combatants from swinging at each other
-    for (const e of [ea, eb]) {
-      if (e) e.ccDr.clear();
-      if (e && e.targetId !== null && (e.targetId === duel.a || e.targetId === duel.b)) {
-        e.autoAttack = false;
-      }
-    }
-    if (ea) this.clearAurasFromSource(ea, duel.b);
-    if (eb) this.clearAurasFromSource(eb, duel.a);
-    if (winnerPid !== null && aMeta && bMeta) {
-      const winner = winnerPid === duel.a ? aMeta : bMeta;
-      const loser = winnerPid === duel.a ? bMeta : aMeta;
-      this.emit({ type: 'duelEnd', winnerName: winner.name, loserName: loser.name });
-    } else if (aMeta && bMeta) {
-      for (const dPid of [duel.a, duel.b]) {
-        this.emit({ type: 'log', text: 'The duel has ended.', color: '#fa6', pid: dPid });
-      }
-    }
+  endDuel(duel: DuelState, winnerPid: number | null): void {
+    duelHelpers.endDuel(this, duel, winnerPid);
   }
 
   duelFor(pid: number): DuelState | null {
-    return this.duels.get(pid) ?? null;
+    return duelHelpers.duelFor(this, pid);
   }
 
   // -------------------------------------------------------------------------
@@ -9087,1271 +8982,131 @@ export class Sim {
   // -------------------------------------------------------------------------
 
   arenaQueueJoin(pidOrFormat?: number | ArenaFormat, format: ArenaFormat = '1v1'): void {
-    let pid: number | undefined;
-    let fmt: ArenaFormat = format;
-    if (typeof pidOrFormat === 'string') { fmt = pidOrFormat; pid = undefined; }
-    else { pid = pidOrFormat; }
-    const r = this.resolve(pid);
-    if (!r) return;
-    const id = r.meta.entityId;
-    if (this.isArenaQueued(id)) {
-      const currentFmt = this.arenaQueuedFormat(id);
-      if (currentFmt !== fmt) {
-        this.error(id, `You are already in the ${currentFmt} queue. Leave it before queueing for ${fmt}.`);
-        return;
-      }
-      const position = this.arenaQueuePosition(id, fmt);
-      this.emit({ type: 'arenaQueued', position, format: fmt, pid: id });
-      return;
-    }
-    if (this.arenaMatches.has(id)) { this.error(id, 'You are already in an arena match.'); return; }
-    if (r.e.dead) { this.error(id, 'You cannot queue for the arena while dead.'); return; }
-    if (this.duels.has(id)) { this.error(id, 'You cannot queue while dueling.'); return; }
-    if (this.trades.has(id)) { this.error(id, 'Finish your trade before queueing.'); return; }
-    if (r.e.pos.x > DUNGEON_X_THRESHOLD) { this.error(id, 'You cannot queue from inside an instance.'); return; }
-
-    if (fmt === '1v1') {
-      const party = this.partyOf(id);
-      if (party && party.members.length > 1) {
-        this.error(id, 'Leave your party before queueing for 1v1.');
-        return;
-      }
-      this.arenaQueue1v1.push(id);
-      this.emit({ type: 'arenaQueued', position: this.arenaQueue1v1.length, format: '1v1', pid: id });
-      this.emit({ type: 'log', text: 'You join the Ashen Coliseum queue. Stand by for a worthy opponent…', color: '#ffa040', pid: id });
-      return;
-    }
-
-    // 2v2 and Fiesta share the same team-formation + queueing path; only the
-    // destination queue and the flavour text differ.
-    const isFiesta = fmt === 'fiesta';
-    const label = isFiesta ? 'Fiesta' : '2v2';
-    const party = this.partyOf(id);
-    let unitPids: number[];
-    if (!party || party.members.length === 1) {
-      unitPids = [id];
-    } else if (party.members.length === 2) {
-      if (party.leader !== id) {
-        this.error(id, `Only the party leader may queue your team for ${label}.`);
-        return;
-      }
-      unitPids = [...party.members];
-    } else {
-      this.error(id, `${label} premade requires a party of exactly two.`);
-      return;
-    }
-    for (const mPid of unitPids) {
-      if (mPid === id) continue;
-      const e = this.entities.get(mPid);
-      const mMeta = this.players.get(mPid);
-      if (!e || !mMeta) { this.error(id, 'A party member is unavailable.'); return; }
-      if (e.dead) { this.error(id, `${mMeta.name} cannot queue while dead.`); return; }
-      if (this.arenaMatches.has(mPid)) { this.error(id, `${mMeta.name} is already in an arena match.`); return; }
-      if (this.isArenaQueued(mPid)) { this.error(id, `${mMeta.name} is already in the arena queue.`); return; }
-      if (this.duels.has(mPid)) { this.error(id, `${mMeta.name} cannot queue while dueling.`); return; }
-      if (this.trades.has(mPid)) { this.error(id, `${mMeta.name} must finish trading before queueing.`); return; }
-      if (e.pos.x > DUNGEON_X_THRESHOLD) { this.error(id, `${mMeta.name} cannot queue from inside an instance.`); return; }
-    }
-    const queue = isFiesta ? this.arenaQueueFiesta : this.arenaQueue2v2;
-    const unit: ArenaQueueUnit = { pids: unitPids, rating: this.arenaTeamRating(unitPids, '2v2') };
-    queue.push(unit);
-    const position = queue.reduce((n, u) => n + u.pids.length, 0);
-    const joinText = isFiesta
-      ? 'You join the 2v2 Fiesta queue. Get ready to PARTY…'
-      : 'You join the Ashen Coliseum 2v2 queue. Stand by for opponents…';
-    for (const mPid of unitPids) {
-      this.emit({ type: 'arenaQueued', position, format: fmt, pid: mPid });
-      this.emit({ type: 'log', text: joinText, color: isFiesta ? '#ff3df0' : '#ffa040', pid: mPid });
-    }
+    arenaHelpers.arenaQueueJoin(this, pidOrFormat, format);
   }
 
   arenaQueueLeave(pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const id = r.meta.entityId;
-    const fmt = this.arenaQueuedFormat(id);
-    const teamQueue = fmt === '2v2' ? this.arenaQueue2v2 : fmt === 'fiesta' ? this.arenaQueueFiesta : null;
-    const unit = teamQueue ? teamQueue.find((u) => u.pids.includes(id)) : null;
-    if (this.arenaDequeue(id)) {
-      this.emit({ type: 'arenaUnqueued', pid: id });
-      const leaveText = fmt === 'fiesta' ? 'You leave the 2v2 Fiesta queue.'
-        : fmt === '2v2' ? 'You leave the Ashen Coliseum 2v2 queue.'
-          : 'You leave the Ashen Coliseum queue.';
-      this.emit({ type: 'log', text: leaveText, color: '#ffa040', pid: id });
-      if (unit) {
-        const teamLeaveText = fmt === 'fiesta'
-          ? 'Your team leaves the 2v2 Fiesta queue.'
-          : 'Your team leaves the Ashen Coliseum 2v2 queue.';
-        for (const mPid of unit.pids) {
-          if (mPid === id) continue;
-          this.emit({ type: 'arenaUnqueued', pid: mPid });
-          this.emit({ type: 'log', text: teamLeaveText, color: '#ffa040', pid: mPid });
-        }
-      }
-    }
+    arenaHelpers.arenaQueueLeave(this, pid);
   }
 
-  private isArenaQueued(pid: number): boolean {
-    return this.arenaQueue1v1.includes(pid)
-      || this.arenaQueue2v2.some((u) => u.pids.includes(pid))
-      || this.arenaQueueFiesta.some((u) => u.pids.includes(pid));
+  isArenaQueued(pid: number): boolean {
+    return arenaHelpers.isArenaQueued(this, pid);
   }
 
-  private arenaQueuedFormat(pid: number): ArenaFormat | null {
-    if (this.arenaQueue1v1.includes(pid)) return '1v1';
-    if (this.arenaQueue2v2.some((u) => u.pids.includes(pid))) return '2v2';
-    if (this.arenaQueueFiesta.some((u) => u.pids.includes(pid))) return 'fiesta';
-    return null;
+  arenaQueuedFormat(pid: number): ArenaFormat | null {
+    return arenaHelpers.arenaQueuedFormat(this, pid);
   }
 
-  private arenaQueuePosition(pid: number, format: ArenaFormat): number {
-    if (format === '1v1') return this.arenaQueue1v1.indexOf(pid) + 1;
-    const queue = format === 'fiesta' ? this.arenaQueueFiesta : this.arenaQueue2v2;
-    let pos = 0;
-    for (const unit of queue) {
-      if (unit.pids.includes(pid)) return pos + 1;
-      pos += unit.pids.length;
-    }
-    return pos + 1;
+  arenaQueuePosition(pid: number, format: ArenaFormat): number {
+    return arenaHelpers.arenaQueuePosition(this, pid, format);
   }
 
-  private arenaDequeue(pid: number): boolean {
-    const i1 = this.arenaQueue1v1.indexOf(pid);
-    if (i1 >= 0) { this.arenaQueue1v1.splice(i1, 1); return true; }
-    const ui = this.arenaQueue2v2.findIndex((u) => u.pids.includes(pid));
-    if (ui >= 0) { this.arenaQueue2v2.splice(ui, 1); return true; }
-    const fi = this.arenaQueueFiesta.findIndex((u) => u.pids.includes(pid));
-    if (fi >= 0) { this.arenaQueueFiesta.splice(fi, 1); return true; }
-    return false;
+  arenaDequeue(pid: number): boolean {
+    return arenaHelpers.arenaDequeue(this, pid);
   }
 
-  private freeArenaSlot(): number | null {
-    for (let i = 0; i < ARENA_SLOT_COUNT; i++) {
-      if (!this.arenaBusySlots.has(i)) return i;
-    }
-    return null;
-  }
-
-  private arenaTeamOf(match: ArenaMatch, pid: number): 'A' | 'B' | null {
-    if (match.teamA.includes(pid)) return 'A';
-    if (match.teamB.includes(pid)) return 'B';
-    return null;
+  arenaTeamOf(match: ArenaMatch, pid: number): 'A' | 'B' | null {
+    return arenaHelpers.arenaTeamOf(this, match, pid);
   }
 
   arenaAllPids(match: ArenaMatch): number[] {
-    return [...match.teamA, ...match.teamB];
+    return arenaHelpers.arenaAllPids(match);
   }
 
-  private arenaStanding(meta: PlayerMeta, format: ArenaFormat): ArenaStanding {
-    return format === '2v2'
-      ? { rating: meta.arena2v2Rating, wins: meta.arena2v2Wins, losses: meta.arena2v2Losses }
-      : { rating: meta.arenaRating, wins: meta.arenaWins, losses: meta.arenaLosses };
+  arenaStanding(meta: PlayerMeta, format: ArenaFormat): ArenaStanding {
+    return arenaHelpers.arenaStanding(this, meta, format);
   }
 
-  private arenaRatingForPid(pid: number, format: ArenaFormat): number {
-    const meta = this.players.get(pid);
-    return meta ? this.arenaStanding(meta, format).rating : ARENA_BASE_RATING;
+  arenaRatingForPid(pid: number, format: ArenaFormat): number {
+    return arenaHelpers.arenaRatingForPid(this, pid, format);
   }
 
-  private addArenaResult(meta: PlayerMeta, format: ArenaFormat, delta: number, won: boolean | null): { before: number; after: number } {
-    const before = this.arenaStanding(meta, format).rating;
-    const after = Math.max(ARENA_MIN_RATING, before + delta);
-    if (format === '2v2') {
-      meta.arena2v2Rating = after;
-      if (won === true) meta.arena2v2Wins++;
-      else if (won === false) meta.arena2v2Losses++;
-    } else {
-      meta.arenaRating = after;
-      if (won === true) meta.arenaWins++;
-      else if (won === false) meta.arenaLosses++;
-    }
-    return { before, after };
+  addArenaResult(meta: PlayerMeta, format: ArenaFormat, delta: number, won: boolean | null): { before: number; after: number } {
+    return arenaHelpers.addArenaResult(this, meta, format, delta, won);
   }
 
-  private arenaTeamRating(pids: number[], format: ArenaFormat): number {
-    if (pids.length === 0) return ARENA_BASE_RATING;
-    let sum = 0;
-    for (const pid of pids) sum += this.arenaRatingForPid(pid, format);
-    return sum / pids.length;
+  arenaTeamRating(pids: number[], format: ArenaFormat): number {
+    return arenaHelpers.arenaTeamRating(this, pids, format);
   }
 
-  private isArenaCrossTeam(match: ArenaMatch, attackerPid: number, targetPid: number): boolean {
-    const atkTeam = this.arenaTeamOf(match, attackerPid);
-    const tgtTeam = this.arenaTeamOf(match, targetPid);
-    if (!atkTeam || !tgtTeam || atkTeam === tgtTeam) return false;
-    if (this.arenaIsDown(match, attackerPid)) return false;
-    return !this.arenaIsDown(match, targetPid);
+  isArenaCrossTeam(match: ArenaMatch, attackerPid: number, targetPid: number): boolean {
+    return arenaHelpers.isArenaCrossTeam(this, match, attackerPid, targetPid);
   }
 
-  // "Down" = out of the fight right now. Ranked bouts eliminate permanently
-  // (`defeated`); Fiesta only benches you until your respawn timer elapses.
-  private arenaIsDown(match: ArenaMatch, pid: number): boolean {
-    if (match.fiesta) return match.fiesta.respawn.has(pid);
-    return match.defeated.has(pid);
+  arenaIsDown(match: ArenaMatch, pid: number): boolean {
+    return arenaHelpers.arenaIsDown(this, match, pid);
   }
 
-  private isArenaTeamWiped(match: ArenaMatch, team: 'A' | 'B'): boolean {
-    const pids = team === 'A' ? match.teamA : match.teamB;
-    return pids.every((pid) => match.defeated.has(pid));
+  isArenaTeamWiped(match: ArenaMatch, team: 'A' | 'B'): boolean {
+    return arenaHelpers.isArenaTeamWiped(this, match, team);
   }
 
-  private arenaTeamHpFrac(match: ArenaMatch, team: 'A' | 'B'): number {
-    const pids = team === 'A' ? match.teamA : match.teamB;
-    let sum = 0, count = 0;
-    for (const pid of pids) {
-      if (match.defeated.has(pid)) continue;
-      const e = this.entities.get(pid);
-      if (!e) continue;
-      sum += e.hp / Math.max(1, e.maxHp);
-      count++;
-    }
-    return count > 0 ? sum / count : 0;
+  arenaTeamHpFrac(match: ArenaMatch, team: 'A' | 'B'): number {
+    return arenaHelpers.arenaTeamHpFrac(this, match, team);
   }
 
-  private arenaCombatants(pids: number[]): ArenaCombatant[] {
-    const out: ArenaCombatant[] = [];
-    for (const pid of pids) {
-      const meta = this.players.get(pid);
-      const e = this.entities.get(pid);
-      if (meta && e) out.push({ pid, name: meta.name, cls: meta.cls, level: e.level });
-    }
-    return out;
+  arenaCombatants(pids: number[]): ArenaCombatant[] {
+    return arenaHelpers.arenaCombatants(this, pids);
   }
 
-  private updateArena(): void {
-    this.matchmakeArena1v1();
-    this.matchmakeArena2v2();
-    const seen = new Set<ArenaMatch>();
-    for (const match of this.arenaMatches.values()) {
-      if (seen.has(match)) continue;
-      seen.add(match);
-      const missingA = match.teamA.some((pid) => !this.entities.get(pid));
-      const missingB = match.teamB.some((pid) => !this.entities.get(pid));
-      if (missingA || missingB) {
-        if (match.state === 'over') this.returnFromArena(match);
-        else {
-          let winner: 'A' | 'B' | null = null;
-          if (missingA && !missingB) winner = 'B';
-          else if (missingB && !missingA) winner = 'A';
-          this.endArenaMatch(match, winner, 'forfeit');
-        }
-        continue;
-      }
-      if (match.state === 'over') {
-        match.timer -= DT;
-        if (match.timer <= 0) this.returnFromArena(match);
-        continue;
-      }
-      const fighters = this.arenaAllPids(match).map((pid) => this.entities.get(pid)!).filter(Boolean);
-      if (match.state === 'countdown') {
-        const before = Math.ceil(match.timer);
-        match.timer -= DT;
-        const after = Math.ceil(match.timer);
-        if (after < before && after > 0) {
-          for (const mPid of this.arenaAllPids(match)) this.emit({ type: 'arenaCountdown', seconds: after, pid: mPid });
-        }
-        if (match.timer <= 0) {
-          match.state = 'active';
-          match.timer = 0;
-          for (const e of fighters) this.readyArenaFighter(e, { clearPrep: false });
-          for (const mPid of this.arenaAllPids(match)) {
-            this.emit({ type: 'log', text: match.fiesta ? 'FIESTA — GO!' : 'Fight!', color: '#ff5a3c', pid: mPid });
-            this.emit({ type: 'arenaStart', pid: mPid });
-          }
-          if (match.fiesta) {
-            for (const mPid of this.arenaAllPids(match)) {
-              this.emit({ type: 'fiestaScore', a: 0, b: 0, limit: match.fiesta.scoreLimit, team: this.arenaTeamOf(match, mPid)!, pid: mPid });
-            }
-          }
-        }
-        continue;
-      }
-      match.timer += DT;
-      if (match.fiesta) { this.updateFiestaActive(match); continue; }
-      if (match.timer >= ARENA_MAX_DURATION) {
-        const fa = this.arenaTeamHpFrac(match, 'A');
-        const fb = this.arenaTeamHpFrac(match, 'B');
-        const winner = Math.abs(fa - fb) < 0.02 ? null : fa > fb ? 'A' : 'B';
-        this.endArenaMatch(match, winner, 'timeout');
-      }
-    }
+  updateArena(): void {
+    arenaHelpers.updateArena(this);
   }
 
-  private matchmakeArena1v1(): void {
-    let guard = ARENA_SLOT_COUNT + 1;
-    while (guard-- > 0) {
-      this.arenaQueue1v1 = this.arenaQueue1v1.filter((id) => {
-        const e = this.entities.get(id);
-        return !!e && !e.dead && !this.arenaMatches.has(id);
-      });
-      if (this.arenaQueue1v1.length < 2 || this.freeArenaSlot() === null) return;
-      const aPid = this.arenaQueue1v1[0];
-      const aRating = this.arenaRatingForPid(aPid, '1v1');
-      let bPid = -1, bestGap = Infinity;
-      for (let i = 1; i < this.arenaQueue1v1.length; i++) {
-        const id = this.arenaQueue1v1[i];
-        const gap = Math.abs(this.arenaRatingForPid(id, '1v1') - aRating);
-        if (gap < bestGap) { bestGap = gap; bPid = id; }
-      }
-      if (bPid < 0) return;
-      this.arenaDequeue(aPid);
-      this.arenaDequeue(bPid);
-      this.startArenaMatch('1v1', [aPid], [bPid]);
-    }
-  }
-
-  private pruneTeamQueue(fmt: '2v2' | 'fiesta'): void {
-    const keep = (unit: ArenaQueueUnit) => unit.pids.every((id) => {
-      const e = this.entities.get(id);
-      return !!e && !e.dead && !this.arenaMatches.has(id);
-    });
-    if (fmt === 'fiesta') this.arenaQueueFiesta = this.arenaQueueFiesta.filter(keep);
-    else this.arenaQueue2v2 = this.arenaQueue2v2.filter(keep);
-  }
-
-  private removeTeamQueueUnits(units: ArenaQueueUnit[], fmt: '2v2' | 'fiesta'): void {
-    const queue = fmt === 'fiesta' ? this.arenaQueueFiesta : this.arenaQueue2v2;
-    for (const unit of units) {
-      const i = queue.indexOf(unit);
-      if (i >= 0) queue.splice(i, 1);
-    }
-  }
-
-  private matchmakeArena2v2(): void {
-    this.matchmakeTeamFormat('2v2');
-    this.matchmakeTeamFormat('fiesta');
-  }
-
-  // Shared 2v2 / Fiesta matchmaker: premades pair off first, then a premade is
-  // filled out against the two closest-rated solos, then four solos form two
-  // pairs. Identical for both formats — only the queue + spawned format differ.
-  private matchmakeTeamFormat(fmt: '2v2' | 'fiesta'): void {
-    let guard = ARENA_SLOT_COUNT + 1;
-    while (guard-- > 0) {
-      this.pruneTeamQueue(fmt);
-      if (this.freeArenaSlot() === null) return;
-      const queue = fmt === 'fiesta' ? this.arenaQueueFiesta : this.arenaQueue2v2;
-
-      const premades = queue.filter((u) => u.pids.length === 2);
-      if (premades.length >= 2) {
-        const anchor = premades[0];
-        let best = premades[1], bestGap = Math.abs(premades[1].rating - anchor.rating);
-        for (let i = 2; i < premades.length; i++) {
-          const gap = Math.abs(premades[i].rating - anchor.rating);
-          if (gap < bestGap) { bestGap = gap; best = premades[i]; }
-        }
-        this.removeTeamQueueUnits([anchor, best], fmt);
-        this.startArenaMatch(fmt, anchor.pids, best.pids);
-        continue;
-      }
-
-      if (premades.length >= 1) {
-        const solos = queue.filter((u) => u.pids.length === 1);
-        if (solos.length >= 2) {
-          const premade = premades[0];
-          const anchorSolo = solos[0];
-          let partner = solos[1], bestGap = Math.abs(solos[1].rating - anchorSolo.rating);
-          for (let i = 2; i < solos.length; i++) {
-            const gap = Math.abs(solos[i].rating - anchorSolo.rating);
-            if (gap < bestGap) { bestGap = gap; partner = solos[i]; }
-          }
-          this.removeTeamQueueUnits([premade, anchorSolo, partner], fmt);
-          this.startArenaMatch(fmt, premade.pids, [anchorSolo.pids[0], partner.pids[0]]);
-          continue;
-        }
-      }
-
-      const solos = queue.filter((u) => u.pids.length === 1);
-      if (solos.length >= 4) {
-        const anchor = solos[0];
-        let partner = solos[1], bestGap = Math.abs(solos[1].rating - anchor.rating);
-        for (let i = 2; i < solos.length; i++) {
-          const gap = Math.abs(solos[i].rating - anchor.rating);
-          if (gap < bestGap) { bestGap = gap; partner = solos[i]; }
-        }
-        const teamASet = new Set([anchor.pids[0], partner.pids[0]]);
-        const rest = solos.filter((u) => !teamASet.has(u.pids[0]));
-        if (rest.length >= 2) {
-          this.removeTeamQueueUnits([anchor, partner, rest[0], rest[1]], fmt);
-          this.startArenaMatch(fmt, [anchor.pids[0], partner.pids[0]], [rest[0].pids[0], rest[1].pids[0]]);
-          continue;
-        }
-      }
-      return;
-    }
-  }
-
-  private startArenaMatch(format: ArenaFormat, teamA: number[], teamB: number[]): void {
-    const slot = this.freeArenaSlot();
-    const allPids = [...teamA, ...teamB];
-    const entities = allPids.map((pid) => this.entities.get(pid));
-    const metas = allPids.map((pid) => this.players.get(pid));
-    if (slot === null || entities.some((e) => !e) || metas.some((m) => !m)) {
-      if (format === '1v1') {
-        for (const pid of allPids) {
-          if (this.entities.get(pid) && !this.arenaMatches.has(pid)) this.arenaQueue1v1.unshift(pid);
-        }
-      } else {
-        const requeue = format === 'fiesta' ? this.arenaQueueFiesta : this.arenaQueue2v2;
-        const okA = teamA.every((pid) => this.entities.get(pid) && !this.arenaMatches.has(pid));
-        const okB = teamB.every((pid) => this.entities.get(pid) && !this.arenaMatches.has(pid));
-        if (okB) requeue.unshift({ pids: teamB, rating: this.arenaTeamRating(teamB, format) });
-        if (okA) requeue.unshift({ pids: teamA, rating: this.arenaTeamRating(teamA, format) });
-      }
-      return;
-    }
-    this.arenaBusySlots.add(slot);
-    const returns = new Map<number, { x: number; z: number; facing: number }>();
-    for (let i = 0; i < allPids.length; i++) {
-      const e = entities[i]!;
-      returns.set(allPids[i], { x: e.pos.x, z: e.pos.z, facing: e.facing });
-    }
-    const isFiesta = format === 'fiesta';
-    const countdown = isFiesta ? FIESTA_COUNTDOWN : ARENA_COUNTDOWN;
-    const match: ArenaMatch = {
-      id: this.nextArenaMatchId++, format, teamA, teamB, slot, state: 'countdown', timer: countdown,
-      returns, ratingA: this.arenaTeamRating(teamA, format), ratingB: this.arenaTeamRating(teamB, format),
-      defeated: new Set(),
-      fiesta: isFiesta ? this.createFiestaState() : undefined,
-    };
-    for (const pid of allPids) this.arenaMatches.set(pid, match);
-    const origin = arenaOrigin(slot);
-    if (format === '1v1') {
-      this.placeInArena(entities[0]!, origin, ARENA_SPAWN_A);
-      this.placeInArena(entities[1]!, origin, ARENA_SPAWN_B);
-    } else {
-      this.placeTeamInArena(teamA, origin, ARENA_SPAWNS_A_2v2);
-      this.placeTeamInArena(teamB, origin, ARENA_SPAWNS_B_2v2);
-    }
-    // Fiesta: everyone fights at a balanced level 20 — standardize before the
-    // clean-slate reset so countdown stats/abilities already reflect it.
-    if (isFiesta) {
-      for (let i = 0; i < allPids.length; i++) {
-        const m = metas[i]; const e = entities[i];
-        if (m && e) this.fiestaStandardize(m, e);
-      }
-    }
-    for (const e of entities) this.resetForArena(e!);
-    this.emitArenaFound(match);
-    const stepText = isFiesta
-      ? 'Welcome to the 2v2 FIESTA! Score takedowns, grab augments, survive the ring!'
-      : 'You step onto the sands of the Ashen Coliseum.';
-    for (const mPid of allPids) {
-      this.emit({ type: 'arenaCountdown', seconds: countdown, pid: mPid });
-      this.emit({ type: 'log', text: stepText, color: isFiesta ? '#ff3df0' : '#ffa040', pid: mPid });
-    }
-  }
-
-  private createFiestaState(): FiestaState {
-    return {
-      scoreA: 0, scoreB: 0, scoreLimit: FIESTA_SCORE_LIMIT,
-      wave: 0, nextWaveAt: FIESTA_FIRST_WAVE_AT,
-      offers: new Map(), ringRadius: FIESTA_RING_START, ringTarget: FIESTA_RING_START,
-      respawn: new Map(), deaths: new Map(), kills: new Map(), streak: new Map(), lastKill: new Map(),
-      pending: new Map(), powerups: [], nextPowerupId: 1, powerupTimer: FIESTA_POWERUP_FIRST,
-      firstBlood: false,
-      // Per-match deterministic stream, seeded off the sim clock + slot so a
-      // replay re-offers identical augment cards.
-      rng: new Rng((this.tickCount * 2654435761 + this.nextArenaMatchId * 40503) >>> 0),
-    };
-  }
-
-  private emitArenaFound(match: ArenaMatch): void {
-    for (const pid of this.arenaAllPids(match)) {
-      const myTeam = this.arenaTeamOf(match, pid)!;
-      const allyPids = (myTeam === 'A' ? match.teamA : match.teamB).filter((p) => p !== pid);
-      const enemyPids = myTeam === 'A' ? match.teamB : match.teamA;
-      const allies = this.arenaCombatants(allyPids);
-      const enemies = this.arenaCombatants(enemyPids);
-      const primary = enemies[0];
-      if (!primary) continue;
-      this.emit({
-        type: 'arenaFound', format: match.format,
-        oppName: enemies.map((e) => e.name).join(' & '),
-        oppClass: primary.cls, oppLevel: primary.level,
-        allies, enemies, pid,
-      });
-    }
-  }
-
-  private placeInArena(e: Entity, origin: { x: number; z: number }, spawn: { x: number; z: number; facing: number }): void {
-    e.pos = this.groundPos(origin.x + spawn.x, origin.z + spawn.z);
-    e.prevPos = { ...e.pos };
-    e.facing = spawn.facing;
-    e.prevFacing = spawn.facing;
-    this.rebucket(e);
-  }
-
-  private placeTeamInArena(pids: number[], origin: { x: number; z: number }, spawns: { x: number; z: number; facing: number }[]): void {
-    for (let i = 0; i < pids.length; i++) {
-      const e = this.entities.get(pids[i]);
-      if (e) this.placeInArena(e, origin, spawns[i] ?? spawns[spawns.length - 1]);
-    }
-  }
-
-  // A clean slate so the bout is decided by play, not by what each fighter
-  // walked in carrying: full health/resource, cooldowns and combat reset.
-  private resetForArena(e: Entity): void {
-    this.readyArenaFighter(e, { clearPrep: true });
-  }
-
-  private readyArenaFighter(e: Entity, opts: { clearPrep: boolean }): void {
-    e.dead = false;
-    if (opts.clearPrep) {
-      e.auras = [];
-      e.cooldowns.clear();
-      e.ccDr.clear();
-    }
-    const meta = this.players.get(e.id);
-    if (meta) recalcPlayerStats(e, meta.cls, meta.equipment, this.playerMods(meta));
-    e.hp = e.maxHp;
-    e.resource = e.resourceType === 'mana' ? e.maxResource : e.resourceType === 'energy' ? 100 : 0;
-    e.targetId = null;
-    e.autoAttack = false;
-    e.queuedOnSwing = null;
-    e.castingAbility = null;
-    e.castRemaining = 0;
-    e.channeling = false;
-    e.comboPoints = 0;
-    e.comboTargetId = null;
-    e.gcdRemaining = 0;
-    e.swingTimer = 0;
-    e.chargeTargetId = null;
-    e.chargePath = [];
-    e.followTargetId = null;
-    e.combatTimer = 99;
-    e.inCombat = false;
-    e.sitting = false;
-    e.eating = null;
-    e.drinking = null;
-  }
-
-  // Decide a bout: score it (once), then either send survivors home now (a
-  // forfeit) or hold everyone on the sands for a brief aftermath before
-  // returning them. winnerTeam null = draw.
-  private endArenaMatch(match: ArenaMatch, winnerTeam: 'A' | 'B' | null, reason: 'defeat' | 'timeout' | 'forfeit'): void {
-    const ratingA0 = match.ratingA;
-    const ratingB0 = match.ratingB;
-    // Fiesta is unranked party play — it never moves the Elo ladder.
-    const ranked = !match.fiesta;
-    let deltaA: number;
-    if (!ranked) {
-      deltaA = 0;
-    } else if (winnerTeam === null) {
-      deltaA = eloDelta(ratingA0, ratingB0, 0.5);
-    } else if (winnerTeam === 'A') {
-      deltaA = eloDelta(ratingA0, ratingB0, 1);
-    } else {
-      deltaA = -eloDelta(ratingB0, ratingA0, 1);
-    }
-
-    const scoreTeam = (team: 'A' | 'B', delta: number, won: boolean | null) => {
-      const pids = team === 'A' ? match.teamA : match.teamB;
-      const enemies = team === 'A' ? match.teamB : match.teamA;
-      const enemyNames = enemies.map((pid) => this.players.get(pid)?.name ?? '?').join(' & ');
-      for (const pid of pids) {
-        const meta = this.players.get(pid);
-        if (!meta) continue;
-        // Fiesta is unranked party play — it never moves the ladder, so report
-        // an unchanged rating; ranked bouts go through the per-bracket updater.
-        let ratingBefore: number, ratingAfter: number;
-        if (ranked) {
-          ({ before: ratingBefore, after: ratingAfter } = this.addArenaResult(meta, match.format, delta, won));
-        } else {
-          ratingBefore = ratingAfter = this.arenaStanding(meta, match.format).rating;
-        }
-        this.emit({
-          type: 'arenaEnd', pid, format: match.format,
-          draw: winnerTeam === null, won: won === true,
-          oppName: enemyNames, ratingBefore, ratingAfter,
-          allies: this.arenaCombatants(pids.filter((p) => p !== pid)),
-          enemies: this.arenaCombatants(enemies),
-        });
-      }
-    };
-
-    const wonA = winnerTeam === null ? null : winnerTeam === 'A';
-    const wonB = winnerTeam === null ? null : winnerTeam === 'B';
-    scoreTeam('A', deltaA, wonA);
-    scoreTeam('B', -deltaA, wonB);
-
-    if (reason === 'forfeit') { this.returnFromArena(match); return; }
-
-    const allPresent = this.arenaAllPids(match).every((pid) => this.entities.get(pid));
-    if (!allPresent) { this.returnFromArena(match); return; }
-
-    for (const pid of this.arenaAllPids(match)) {
-      if (match.defeated.has(pid)) continue;
-      const e = this.entities.get(pid);
-      if (e) this.resetForArena(e);
-    }
-    match.state = 'over';
-    match.timer = ARENA_RETURN_DELAY;
-    const overText = match.fiesta ? 'FIESTA OVER! What a party. Returning to the world…' : 'The bout is decided. Returning to the world…';
-    for (const mPid of this.arenaAllPids(match)) {
-      this.emit({ type: 'log', text: overText, color: match.fiesta ? '#ff3df0' : '#ffa040', pid: mPid });
-    }
-  }
-
-  // Teleport all fighters back to where they queued, fully cleansed, and
-  // release the instance slot.
-  private returnFromArena(match: ArenaMatch): void {
-    for (const pid of this.arenaAllPids(match)) this.arenaMatches.delete(pid);
-    this.arenaBusySlots.delete(match.slot);
-    for (const pid of this.arenaAllPids(match)) {
-      const e = this.entities.get(pid);
-      const ret = match.returns.get(pid);
-      if (!e || !ret) continue;
-      // Fiesta augments + the level-20 standardization are bout-only — undo both
-      // before the player goes home so resetForArena recomputes their real stats.
-      if (match.fiesta) {
-        const meta = this.players.get(pid);
-        if (meta) { this.fiestaRestoreChar(meta, e); this.clearFiestaAugments(meta, e); }
-      }
-      this.resetForArena(e);
-      e.pos = this.groundPos(ret.x, ret.z);
-      e.prevPos = { ...e.pos };
-      e.facing = ret.facing;
-      e.dead = false;
-      this.rebucket(e);
-      this.emit({ type: 'respawn', pid: e.id });
-    }
+  endArenaMatch(match: ArenaMatch, winnerTeam: 'A' | 'B' | null, reason: 'defeat' | 'timeout' | 'forfeit'): void {
+    arenaHelpers.endArenaMatch(this, match, winnerTeam, reason);
   }
 
   arenaMatchFor(pid: number): ArenaMatch | null {
-    return this.arenaMatches.get(pid) ?? null;
+    return arenaHelpers.arenaMatchFor(this, pid);
   }
 
-  // -------------------------------------------------------------------------
-  // 2v2 Fiesta — the dopamine-maxxed party mode. Score-based respawning bouts
-  // with augment waves and a closing hazard ring. The match lifecycle reuses the
-  // arena's countdown/aftermath; everything below drives the active phase.
-  // -------------------------------------------------------------------------
-
-  // The effective talent modifiers for a player: their talents with any Fiesta
-  // augments folded in. Every stat/ability/threat recompute reads through this,
-  // so augments persist through aura procs, gear swaps, and respawns.
   playerMods(meta: PlayerMeta): TalentModifiers {
     return meta.fiestaMods ?? meta.talentMods;
   }
 
-  // talentMods + the chosen augments' flat effects, deep-cloned so the base
-  // talent struct is never mutated.
-  private mergeAugmentMods(base: TalentModifiers, augIds: string[]): TalentModifiers {
-    const m: TalentModifiers = {
-      spec: base.spec, role: base.role,
-      stats: { ...base.stats },
-      global: { ...base.global },
-      abilities: {},
-      grants: [...base.grants],
-    };
-    for (const k in base.abilities) m.abilities[k] = { ...base.abilities[k] };
-    for (const id of augIds) {
-      const eff = AUGMENTS_BY_ID[id]?.effect;
-      if (!eff) continue;
-      if (eff.stats) {
-        const s = m.stats, e = eff.stats;
-        s.str += e.str ?? 0; s.agi += e.agi ?? 0; s.sta += e.sta ?? 0; s.int += e.int ?? 0; s.spi += e.spi ?? 0;
-        s.armor += e.armor ?? 0; s.ap += e.ap ?? 0; s.crit += e.crit ?? 0; s.dodge += e.dodge ?? 0;
-        s.apPct += e.apPct ?? 0; s.staPct += e.staPct ?? 0; s.armorPct += e.armorPct ?? 0; s.maxHpPct += e.maxHpPct ?? 0;
-      }
-      if (eff.global) {
-        const g = m.global, e = eff.global;
-        g.meleeDmgPct += e.meleeDmgPct ?? 0; g.spellDmgPct += e.spellDmgPct ?? 0;
-        g.healPct += e.healPct ?? 0; g.threatPct += e.threatPct ?? 0;
-      }
-      for (const am of eff.ability ?? []) {
-        const cur = m.abilities[am.ability] ?? (m.abilities[am.ability] = { dmgPct: 0, flatDmg: 0, costPct: 0, cooldownPct: 0, castPct: 0 });
-        cur.dmgPct += am.dmgPct ?? 0; cur.flatDmg += am.flatDmg ?? 0;
-        cur.costPct += am.costPct ?? 0; cur.cooldownPct += am.cooldownPct ?? 0; cur.castPct += am.castPct ?? 0;
-      }
-      if (eff.grant) m.grants.push({ ability: eff.grant.ability, rank: eff.grant.rank ?? 1 });
-    }
-    return m;
-  }
-
-  // Recompute a fighter's effective modifiers + special bag from their picked
-  // augments, then rebuild known abilities and stats (preserving hp fraction so
-  // a +maxHp augment grows the bar instead of healing to full).
-  private fiestaApplyAugments(meta: PlayerMeta, e: Entity): void {
-    meta.fiestaMods = this.mergeAugmentMods(meta.talentMods, meta.fiestaAugments);
-    const sp: AugmentSpecial = {};
-    for (const id of meta.fiestaAugments) {
-      const s = AUGMENTS_BY_ID[id]?.special;
-      if (!s) continue;
-      if (s.lifestealPct) sp.lifestealPct = (sp.lifestealPct ?? 0) + s.lifestealPct;
-      if (s.moveSpeedPct) sp.moveSpeedPct = (sp.moveSpeedPct ?? 0) + s.moveSpeedPct;
-      if (s.scorePerKill) sp.scorePerKill = (sp.scorePerKill ?? 0) + s.scorePerKill;
-    }
-    meta.fiestaSpecial = sp;
-    meta.known = abilitiesKnownAt(meta.cls, e.level, meta.fiestaMods);
-    const frac = e.maxHp > 0 ? e.hp / e.maxHp : 1;
-    recalcPlayerStats(e, meta.cls, meta.equipment, meta.fiestaMods);
-    e.hp = e.dead ? 0 : Math.max(1, Math.round(e.maxHp * frac));
-  }
-
-  // Strip all Fiesta augment state and restore plain talent-only stats/abilities.
-  private clearFiestaAugments(meta: PlayerMeta, e: Entity): void {
-    if (meta.fiestaAugments.length === 0 && !meta.fiestaMods && !meta.fiestaSpecial.lifestealPct
-      && !meta.fiestaSpecial.moveSpeedPct && !meta.fiestaSpecial.scorePerKill) return;
-    meta.fiestaAugments = [];
-    meta.fiestaMods = null;
-    meta.fiestaSpecial = {};
-    meta.known = abilitiesKnownAt(meta.cls, e.level, meta.talentMods);
-    recalcPlayerStats(e, meta.cls, meta.equipment, meta.talentMods);
-  }
-
-  // Standardize a fighter to a balanced level-20 build for the bout. The
-  // pre-fiesta character is snapshotted in meta.fiestaRestore (which also makes
-  // serializeCharacter persist the real, not the temporary, state).
-  private fiestaStandardize(meta: PlayerMeta, e: Entity): void {
-    if (meta.fiestaRestore) return;
-    meta.fiestaRestore = { level: e.level, xp: meta.xp, talents: cloneAllocation(meta.talents) };
-    e.level = FIESTA_STANDARD_LEVEL;
-    meta.talents = defaultBuild(meta.cls, talentPointsAtLevel(FIESTA_STANDARD_LEVEL));
-    meta.talentMods = computeTalentModifiers(meta.cls, meta.talents);
-    meta.known = abilitiesKnownAt(meta.cls, e.level, this.playerMods(meta));
-    recalcPlayerStats(e, meta.cls, meta.equipment, this.playerMods(meta));
-  }
-
-  // Undo fiestaStandardize: restore the player's real level/xp/talents.
-  private fiestaRestoreChar(meta: PlayerMeta, e: Entity): void {
-    const snap = meta.fiestaRestore;
-    if (!snap) return;
-    e.level = snap.level;
-    meta.xp = snap.xp;
-    meta.talents = snap.talents;
-    meta.talentMods = computeTalentModifiers(meta.cls, meta.talents);
-    meta.fiestaRestore = null;
-    meta.known = abilitiesKnownAt(meta.cls, e.level, meta.talentMods);
-    recalcPlayerStats(e, meta.cls, meta.equipment, meta.talentMods);
-  }
-
-  // Player command: lock in one of the augments currently on offer.
   arenaAugmentPick(augmentId: string, pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const id = r.meta.entityId;
-    const match = this.arenaMatches.get(id);
-    if (!match?.fiesta || match.state !== 'active') return;
-    const offer = match.fiesta.offers.get(id);
-    if (!offer) { this.error(id, 'You have no augment to choose right now.'); return; }
-    if (!offer.choices.includes(augmentId)) { this.error(id, 'That augment is not on offer.'); return; }
-    match.fiesta.offers.delete(id);
-    r.meta.fiestaAugments.push(augmentId);
-    this.fiestaApplyAugments(r.meta, r.e);
-    for (const mPid of this.arenaAllPids(match)) {
-      this.emit({ type: 'augmentChosen', augmentId, byPid: id, byName: r.meta.name, mine: mPid === id, pid: mPid });
-    }
-    // Still benched with more waves banked? Offer the next one right away.
-    if (this.arenaIsDown(match, id)) this.fiestaPresentPending(match, id);
+    arenaHelpers.arenaAugmentPick(this, augmentId, pid);
   }
 
-  private fiestaRespawnTime(deaths: number, elapsed: number): number {
-    const t = FIESTA_RESPAWN_BASE
-      + (deaths - 1) * FIESTA_RESPAWN_PER_DEATH
-      + Math.floor(elapsed / 60) * FIESTA_RESPAWN_PER_MINUTE;
-    return Math.min(FIESTA_RESPAWN_MAX, t);
+  fiestaTakedown(match: ArenaMatch, killerPid: number, victim: Entity): void {
+    arenaHelpers.fiestaTakedown(this, match, killerPid, victim);
   }
 
-  // Strip a downed fighter to a clean dead state WITHOUT the normal player-death
-  // (graveyard) flow — Fiesta revives them itself on a timer.
-  private fiestaDownEntity(e: Entity, killer: Entity | null): void {
-    e.dead = true;
-    e.hp = 0;
-    e.auras = [];
-    e.ccDr.clear();
-    e.castingAbility = null;
-    e.castRemaining = 0;
-    e.channeling = false;
-    e.autoAttack = false;
-    e.queuedOnSwing = null;
-    e.comboPoints = 0;
-    e.comboTargetId = null;
-    e.eating = null; e.drinking = null; e.sitting = false;
-    e.chargeTargetId = null; e.chargePath = []; e.followTargetId = null;
-    e.targetId = null;
-    const meta = this.players.get(e.id);
-    if (meta) meta.counters.deaths++;
-    this.emit({ type: 'death', entityId: e.id, killerId: killer?.id ?? -1 });
+  fiestaDown(match: ArenaMatch, victim: Entity, killerPid: number | null): void {
+    arenaHelpers.fiestaDown(this, match, victim, killerPid);
   }
-
-  // Bench a fighter and start their (growing) respawn countdown.
-  private fiestaDown(match: ArenaMatch, victim: Entity, killerPid: number | null): void {
-    const f = match.fiesta!;
-    if (f.respawn.has(victim.id)) return;
-    const killer = killerPid !== null ? this.entities.get(killerPid) ?? null : null;
-    this.fiestaDownEntity(victim, killer);
-    const deaths = (f.deaths.get(victim.id) ?? 0) + 1;
-    f.deaths.set(victim.id, deaths);
-    const respawnIn = this.fiestaRespawnTime(deaths, match.timer);
-    f.respawn.set(victim.id, respawnIn);
-    f.streak.set(victim.id, 0);
-    this.emit({ type: 'fiestaDown', seconds: Math.ceil(respawnIn), pid: victim.id });
-    // Down time is the polite moment to offer any augment that's been waiting.
-    this.fiestaPresentPending(match, victim.id);
-  }
-
-  // A scored takedown: award the point(s), bench the victim, fire the right
-  // word-pop, broadcast the new tally, and end the bout if the cap is reached.
-  private fiestaTakedown(match: ArenaMatch, killerPid: number, victim: Entity): void {
-    const f = match.fiesta!;
-    const victimStreak = f.streak.get(victim.id) ?? 0;
-    const killerTeam = this.arenaTeamOf(match, killerPid);
-    const killerMeta = this.players.get(killerPid);
-    const points = 1 + (killerMeta?.fiestaSpecial.scorePerKill ?? 0);
-    if (killerTeam === 'A') f.scoreA += points; else if (killerTeam === 'B') f.scoreB += points;
-    if (killerMeta) killerMeta.counters.kills++;
-    f.kills.set(killerPid, (f.kills.get(killerPid) ?? 0) + 1);
-
-    this.fiestaDown(match, victim, killerPid);
-
-    const now = match.timer;
-    const rapid = now - (f.lastKill.get(killerPid) ?? -999) <= 4;
-    f.lastKill.set(killerPid, now);
-    const ks = (f.streak.get(killerPid) ?? 0) + 1;
-    f.streak.set(killerPid, ks);
-    if (!f.firstBlood) { f.firstBlood = true; this.emit({ type: 'fiestaWord', flavor: 'firstblood', pid: killerPid }); }
-    else if (victimStreak >= 3) this.emit({ type: 'fiestaWord', flavor: 'shutdown', pid: killerPid });
-    else if (rapid) this.emit({ type: 'fiestaWord', flavor: 'doublekill', pid: killerPid });
-    else if (ks >= 3) this.emit({ type: 'fiestaWord', flavor: 'spree', n: ks, pid: killerPid });
-    else this.emit({ type: 'fiestaWord', flavor: 'kill', pid: killerPid });
-
-    for (const mPid of this.arenaAllPids(match)) {
-      this.emit({ type: 'fiestaScore', a: f.scoreA, b: f.scoreB, limit: f.scoreLimit, team: this.arenaTeamOf(match, mPid)!, pid: mPid });
-    }
-
-    if (f.scoreA >= f.scoreLimit || f.scoreB >= f.scoreLimit) {
-      this.endArenaMatch(match, f.scoreA >= f.scoreLimit ? 'A' : 'B', 'defeat');
-    }
-  }
-
-  private fiestaRevive(match: ArenaMatch, e: Entity): void {
-    const f = match.fiesta!;
-    f.respawn.delete(e.id);
-    const team = this.arenaTeamOf(match, e.id);
-    if (!team) return;
-    const origin = arenaOrigin(match.slot);
-    const spawns = team === 'A' ? ARENA_SPAWNS_A_2v2 : ARENA_SPAWNS_B_2v2;
-    const teamPids = team === 'A' ? match.teamA : match.teamB;
-    const idx = Math.max(0, teamPids.indexOf(e.id));
-    this.placeInArena(e, origin, spawns[idx] ?? spawns[0]);
-    this.readyArenaFighter(e, { clearPrep: true });
-    this.emit({ type: 'respawn', pid: e.id });
-    this.emit({ type: 'fiestaWord', flavor: 'revived', pid: e.id });
-  }
-
-  private fiestaOpenWave(match: ArenaMatch): void {
-    const f = match.fiesta!;
-    f.wave++;
-    f.nextWaveAt = match.timer + FIESTA_WAVE_INTERVAL;
-    // Close the ring one step toward its minimum with each wave.
-    const frac = f.wave / FIESTA_TOTAL_WAVES;
-    f.ringTarget = Math.round(FIESTA_RING_START - (FIESTA_RING_START - FIESTA_RING_MIN) * frac);
-    const tier = tierForWave(f.wave);
-    for (const pid of this.arenaAllPids(match)) {
-      const meta = this.players.get(pid);
-      const e = this.entities.get(pid);
-      if (!meta || !e) continue;
-      const owned = new Set(meta.fiestaAugments);
-      const pool = eligibleAugments(tier, meta.cls, this.playerMods(meta).role, owned);
-      const choices = this.fiestaPickOffers(f.rng, pool, 3);
-      if (choices.length === 0) continue;
-      // Don't interrupt the fight: queue the offer and reveal it on the player's
-      // next death (or right now if they're already down).
-      const queue = f.pending.get(pid) ?? [];
-      queue.push({ tier, wave: f.wave, choices });
-      f.pending.set(pid, queue);
-      if (this.arenaIsDown(match, pid)) this.fiestaPresentPending(match, pid);
-    }
-    for (const mPid of this.arenaAllPids(match)) {
-      this.emit({ type: 'fiestaWave', wave: f.wave, totalWaves: FIESTA_TOTAL_WAVES, pid: mPid });
-    }
-  }
-
-  // Reveal the oldest queued augment offer (the pick UI watches `offers`), unless
-  // the player is already mid-choice. Fired on death and on wave-open-while-down.
-  private fiestaPresentPending(match: ArenaMatch, pid: number): void {
-    const f = match.fiesta!;
-    if (f.offers.has(pid)) return;
-    const queue = f.pending.get(pid);
-    if (!queue || queue.length === 0) return;
-    const next = queue.shift()!;
-    if (queue.length === 0) f.pending.delete(pid);
-    f.offers.set(pid, next);
-    this.emit({ type: 'augmentOffer', tier: next.tier, wave: next.wave, choices: next.choices, pid });
-  }
-
-  // Deterministic Fisher–Yates draw of up to n augment ids from the eligible pool.
-  private fiestaPickOffers(rng: Rng, pool: AugmentDef[], n: number): string[] {
-    const arr = pool.slice();
-    for (let i = arr.length - 1; i > 0; i--) {
-      const j = Math.floor(rng.next() * (i + 1));
-      const tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
-    }
-    return arr.slice(0, Math.min(n, arr.length)).map((a) => a.id);
-  }
-
-  private fiestaRingDamage(match: ArenaMatch): void {
-    if (this.tickCount % 10 !== 0) return; // twice a second
-    const f = match.fiesta!;
-    const origin = arenaOrigin(match.slot);
-    const cx = origin.x + FIESTA_RING_CX, cz = origin.z + FIESTA_RING_CZ;
-    const interval = 10 * DT;
-    for (const pid of this.arenaAllPids(match)) {
-      if (this.arenaIsDown(match, pid)) continue;
-      const e = this.entities.get(pid);
-      if (!e || e.dead) continue;
-      const d = Math.hypot(e.pos.x - cx, e.pos.z - cz);
-      if (d <= f.ringRadius) continue;
-      const dmg = Math.max(1, Math.round(e.maxHp * FIESTA_RING_DPS_PCT * interval));
-      this.emit({ type: 'damage', sourceId: -1, targetId: pid, amount: Math.min(dmg, e.hp), crit: false, school: 'fire', ability: null, kind: 'hit' });
-      if (e.hp - dmg <= 0) { e.hp = 0; this.fiestaDown(match, e, null); }
-      else e.hp -= dmg;
-    }
-  }
-
-  private updateFiestaActive(match: ArenaMatch): void {
-    const f = match.fiesta!;
-    if (match.timer >= FIESTA_MAX_DURATION) {
-      const winner = f.scoreA === f.scoreB ? null : f.scoreA > f.scoreB ? 'A' : 'B';
-      this.endArenaMatch(match, winner, 'timeout');
-      return;
-    }
-    // Ease the ring toward its target radius and burn anyone caught outside.
-    if (f.ringRadius > f.ringTarget) {
-      f.ringRadius = Math.max(f.ringTarget, f.ringRadius - FIESTA_RING_SHRINK_RATE * DT);
-    }
-    this.fiestaRingDamage(match);
-    this.fiestaUpdatePowerups(match);
-    if (f.wave < FIESTA_TOTAL_WAVES && match.timer >= f.nextWaveAt) this.fiestaOpenWave(match);
-    for (const [pid, t] of [...f.respawn]) {
-      const nt = t - DT;
-      const e = this.entities.get(pid);
-      if (!e) { f.respawn.delete(pid); continue; }
-      if (nt <= 0) this.fiestaRevive(match, e);
-      else f.respawn.set(pid, nt);
-    }
-  }
-
-  // ---- Ring power-ups: spawn on a timer, telegraph, then wait to be grabbed --
-
-  private fiestaUpdatePowerups(match: ArenaMatch): void {
-    const f = match.fiesta!;
-    // age existing power-ups (telegraph → ready → despawn)
-    for (let i = f.powerups.length - 1; i >= 0; i--) {
-      const p = f.powerups[i];
-      p.timer -= DT;
-      if (p.timer <= 0) {
-        if (p.state === 'spawning') { p.state = 'ready'; p.timer = FIESTA_POWERUP_TTL; }
-        else { f.powerups.splice(i, 1); }
-      }
-    }
-    // pickups: a live fighter touching a ready power-up scoops it
-    for (let i = f.powerups.length - 1; i >= 0; i--) {
-      const p = f.powerups[i];
-      if (p.state !== 'ready') continue;
-      for (const pid of this.arenaAllPids(match)) {
-        if (this.arenaIsDown(match, pid)) continue;
-        const e = this.entities.get(pid);
-        if (!e || e.dead) continue;
-        if (Math.hypot(e.pos.x - p.x, e.pos.z - p.z) > FIESTA_POWERUP_RADIUS) continue;
-        this.fiestaGrabPowerup(match, e, p);
-        f.powerups.splice(i, 1);
-        break;
-      }
-    }
-    // spawn timer
-    f.powerupTimer -= DT;
-    if (f.powerupTimer <= 0) {
-      f.powerupTimer = FIESTA_POWERUP_INTERVAL;
-      if (f.powerups.length < FIESTA_POWERUP_MAX) this.fiestaSpawnPowerup(match);
-    }
-  }
-
-  private fiestaSpawnPowerup(match: ArenaMatch): void {
-    const f = match.fiesta!;
-    const def: PowerupDef = f.rng.pick(POWERUPS);
-    const origin = arenaOrigin(match.slot);
-    const cx = origin.x + FIESTA_RING_CX, cz = origin.z + FIESTA_RING_CZ;
-    // somewhere inside the current ring (kept off the exact centre)
-    const ang = f.rng.next() * Math.PI * 2;
-    const r = (0.25 + f.rng.next() * 0.6) * Math.max(3, f.ringRadius - 2);
-    f.powerups.push({
-      id: f.nextPowerupId++, defId: def.id,
-      x: cx + Math.sin(ang) * r, z: cz + Math.cos(ang) * r,
-      state: 'spawning', timer: FIESTA_POWERUP_TELEGRAPH,
-    });
-  }
-
-  private fiestaGrabPowerup(match: ArenaMatch, e: Entity, p: FiestaPowerup): void {
-    const def = POWERUPS_BY_ID[p.defId];
-    if (!def) return;
-    // Re-apply (refreshing) each buff aura for the power-up's duration. These are
-    // real auras, so they survive recalc and tick down in updateAuras.
-    for (const b of def.buffs) {
-      this.applyAura(e, {
-        id: `powerup_${def.id}_${b.kind}`, name: def.name, kind: b.kind,
-        remaining: def.duration, duration: def.duration, value: b.value,
-        sourceId: e.id, school: 'nature',
-      });
-    }
-    // The client localizes the pickup banner/log from this event (defId), so no
-    // English log text is emitted from the sim here.
-    this.emit({ type: 'fiestaPowerup', entityId: e.id, defId: def.id, glow: def.glow, duration: def.duration });
-  }
-
-  // -------------------------------------------------------------------------
-  // 2v2 Fiesta — OFFLINE/DEV practice vs bots. Spawns three AI-driven player
-  // bots, queues them with the local player, and steers them each tick so a full
-  // Fiesta bout plays out solo. Offline only (the online server never calls
-  // these — matches there are made of real players). Deterministic: all bot
-  // randomness flows through this.rng.
-  // -------------------------------------------------------------------------
-
-  private fiestaBotPids: number[] = [];
 
   fiestaPracticeActive(): boolean {
-    return this.fiestaBotPids.some((pid) => this.entities.has(pid));
+    return arenaHelpers.fiestaPracticeActive(this);
   }
 
-  // Toggle target: start a practice set (spawn + queue bots + queue you), or
-  // tear it down if one is already running. Returns true when a set is active
-  // afterward.
   startFiestaPractice(): boolean {
-    const me = this.entities.get(this.primaryId);
-    const meMeta = this.players.get(this.primaryId);
-    if (!me || !meMeta) return false;
-    if (this.fiestaPracticeActive()) { this.stopFiestaPractice(); return false; }
-    if (me.pos.x > DUNGEON_X_THRESHOLD) return false; // must queue from the overworld
-
-    this.fiestaBotPids = [];
-    const kit: { cls: PlayerClass; name: string }[] = [
-      { cls: 'paladin', name: 'Sir Botsworth' },
-      { cls: 'mage', name: 'Botzo the Arcane' },
-      { cls: 'rogue', name: 'Sneakbot' },
-    ];
-    for (let i = 0; i < kit.length; i++) {
-      const pid = this.addPlayer(kit[i].cls, kit[i].name);
-      const e = this.entities.get(pid);
-      if (e) {
-        const ang = (i / kit.length) * Math.PI * 2;
-        e.pos = this.groundPos(me.pos.x + Math.sin(ang) * 4, me.pos.z + Math.cos(ang) * 4);
-        e.prevPos = { ...e.pos };
-        this.rebucket(e);
-        if (me.level > 1) this.setPlayerLevel(me.level, pid); // a fair fight
-      }
-      this.fiestaBotPids.push(pid);
-    }
-    this.fiestaPracticeRequeue(true);
-    return true;
+    return arenaHelpers.startFiestaPractice(this);
   }
 
   stopFiestaPractice(): void {
-    for (const pid of this.fiestaBotPids) {
-      this.arenaQueueLeave(pid);
-      const match = this.arenaMatches.get(pid);
-      if (match) this.returnFromArena(match);
-      if (this.entities.has(pid)) this.removePlayer(pid);
-    }
-    this.fiestaBotPids = [];
+    arenaHelpers.stopFiestaPractice(this);
   }
 
-  // Keep idle practice participants in the queue so bouts flow back-to-back.
-  // `includeMe` also (re)queues the local player — used on the explicit Start
-  // click; the per-tick driver only tops up the bots so you can step away.
-  private fiestaPracticeRequeue(includeMe: boolean): void {
-    const ids = includeMe ? [this.primaryId, ...this.fiestaBotPids] : [...this.fiestaBotPids];
-    for (const pid of ids) {
-      const e = this.entities.get(pid);
-      if (!e || e.dead) continue;
-      if (this.arenaMatches.has(pid) || this.isArenaQueued(pid)) continue;
-      if (e.pos.x > DUNGEON_X_THRESHOLD) continue;
-      this.arenaQueueJoin(pid, 'fiesta');
-    }
-  }
-
-  // Called once per tick from the offline loop (before tick()): keeps the bots
-  // queued between bouts and steers any that are mid-fight.
   updateFiestaBots(): void {
-    if (this.fiestaBotPids.length === 0) return;
-    // drop any bot that no longer exists (shouldn't happen offline, but be safe)
-    this.fiestaBotPids = this.fiestaBotPids.filter((pid) => this.entities.has(pid));
-    this.fiestaPracticeRequeue(false);
-    for (const pid of this.fiestaBotPids) this.driveFiestaBot(pid);
+    arenaHelpers.updateFiestaBots(this);
   }
 
-  private driveFiestaBot(pid: number): void {
-    const e = this.entities.get(pid);
-    const meta = this.players.get(pid);
-    if (!e || !meta) return;
-    const match = this.arenaMatches.get(pid);
-    // Snap up any offered augment immediately (random, deterministic via rng).
-    if (match?.fiesta) {
-      const offer = match.fiesta.offers.get(pid);
-      if (offer && offer.choices.length) this.arenaAugmentPick(this.rng.pick(offer.choices), pid);
-    }
-    meta.moveInput = emptyMoveInput();
-    if (e.dead || !match?.fiesta || match.state !== 'active') return;
-
-    const team = this.arenaTeamOf(match, pid);
-    const enemyPids = team === 'A' ? match.teamB : match.teamA;
-    let target: Entity | null = null, best = Infinity;
-    for (const id of enemyPids) {
-      const en = this.entities.get(id);
-      if (!en || en.dead || this.arenaIsDown(match, id)) continue;
-      const d = dist2d(e.pos, en.pos);
-      if (d < best) { best = d; target = en; }
-    }
-
-    // Stay inside the closing ring above all else.
-    const origin = arenaOrigin(match.slot);
-    const cx = origin.x + FIESTA_RING_CX, cz = origin.z + FIESTA_RING_CZ;
-    const distCenter = Math.hypot(e.pos.x - cx, e.pos.z - cz);
-    if (distCenter > match.fiesta.ringRadius - 2.5) {
-      e.facing = angleTo(e.pos, { x: cx, y: 0, z: cz });
-      meta.moveInput.forward = true;
-      return;
-    }
-    if (!target) return;
-
-    e.facing = angleTo(e.pos, target.pos);
-    const engageRange = CLASSES[meta.cls].ranged ? 22 : MELEE_RANGE * 0.9;
-    if (best > engageRange) meta.moveInput.forward = true;
-    e.targetId = target.id;
-    if (!e.autoAttack) this.startAutoAttack(pid);
-    // Fire an offensive ability now and then (staggered per bot by pid).
-    if (this.tickCount % 24 === pid % 24) {
-      const ability = this.pickBotAbility(meta);
-      if (ability) this.castAbility(ability, pid);
-    }
-  }
-
-  // The bot's go-to offensive ability: a known, enemy-targeted, damage-dealing
-  // spell/strike. castAbility no-ops if it's on cooldown or unaffordable.
-  private pickBotAbility(meta: PlayerMeta): string | null {
-    for (const k of meta.known) {
-      const def = k.def;
-      if (def.targetType === 'friendly' || !def.requiresTarget) continue;
-      const dealsDamage = def.effects.some((ef) =>
-        ef.type === 'directDamage' || ef.type === 'weaponDamage' || ef.type === 'dot');
-      if (dealsDamage) return def.id;
-    }
-    return null;
-  }
-
-  private fiestaMatchInfo(match: ArenaMatch, pid: number, team: 'A' | 'B'): import('../world_api').FiestaMatchInfo {
-    const f = match.fiesta!;
-    const origin = arenaOrigin(match.slot);
-    const meta = this.players.get(pid);
-    const offer = f.offers.get(pid);
-    const respawn = f.respawn.get(pid) ?? 0;
-    const roster = (pids: number[]): import('../world_api').FiestaScoreboardPlayer[] =>
-      pids.map((p) => {
-        const m = this.players.get(p);
-        const e = this.entities.get(p);
-        return {
-          pid: p, name: m?.name ?? '?', cls: m?.cls ?? 'warrior',
-          kills: f.kills.get(p) ?? 0, down: f.respawn.has(p), me: p === pid,
-        };
-      });
-    const powerups = f.powerups.map((p) => ({
-      id: p.id, defId: p.defId, x: p.x, z: p.z, state: p.state,
-      frac: p.state === 'spawning'
-        ? 1 - Math.max(0, p.timer) / FIESTA_POWERUP_TELEGRAPH
-        : Math.max(0, p.timer) / FIESTA_POWERUP_TTL,
-      color: POWERUPS_BY_ID[p.defId]?.color ?? 0xffffff,
-    }));
-    return {
-      team,
-      scoreA: f.scoreA, scoreB: f.scoreB,
-      myScore: team === 'A' ? f.scoreA : f.scoreB,
-      theirScore: team === 'A' ? f.scoreB : f.scoreA,
-      scoreLimit: f.scoreLimit,
-      wave: f.wave, totalWaves: FIESTA_TOTAL_WAVES,
-      ring: { cx: origin.x + FIESTA_RING_CX, cz: origin.z + FIESTA_RING_CZ, radius: f.ringRadius },
-      down: f.respawn.has(pid),
-      respawnIn: Math.ceil(respawn),
-      augments: meta ? [...meta.fiestaAugments] : [],
-      offer: offer ? { tier: offer.tier, wave: offer.wave, choices: [...offer.choices] } : null,
-      augmentPending: f.pending.get(pid)?.length ?? 0,
-      teamA: roster(match.teamA),
-      teamB: roster(match.teamB),
-      powerups,
-    };
-  }
-
-  // Live standings of rated players currently online, best first.
   arenaLadder(format: ArenaFormat = '1v1'): import('../world_api').ArenaLadderEntry[] {
-    const rows: import('../world_api').ArenaLadderEntry[] = [];
-    for (const meta of this.players.values()) {
-      const e = this.entities.get(meta.entityId);
-      if (!e) continue;
-      const standing = this.arenaStanding(meta, format);
-      rows.push({ pid: meta.entityId, name: meta.name, cls: meta.cls, rating: standing.rating, wins: standing.wins, losses: standing.losses });
-    }
-    rows.sort((x, y) => y.rating - x.rating || y.wins - x.wins);
-    return rows.slice(0, ARENA_LADDER_SIZE);
+    return arenaHelpers.arenaLadder(this, format);
   }
 
   arenaInfoFor(pid: number): import('../world_api').ArenaInfo | null {
-    const meta = this.players.get(pid);
-    if (!meta) return null;
-    const match = this.arenaMatches.get(pid);
-    const queuedFmt = this.arenaQueuedFormat(pid);
-    let matchInfo: import('../world_api').ArenaInfo['match'] = null;
-    if (match) {
-      const myTeam = this.arenaTeamOf(match, pid);
-      if (myTeam) {
-        const allyPids = (myTeam === 'A' ? match.teamA : match.teamB).filter((p) => p !== pid);
-        const enemyPids = myTeam === 'A' ? match.teamB : match.teamA;
-        const allies = this.arenaCombatants(allyPids);
-        const enemies = this.arenaCombatants(enemyPids);
-        const primary = enemies[0];
-        if (primary) {
-          matchInfo = {
-            format: match.format, state: match.state,
-            oppName: enemies.map((e) => e.name).join(' & '),
-            oppClass: primary.cls, oppLevel: primary.level, oppPid: primary.pid,
-            allies, enemies,
-            returnIn: match.state === 'over' ? Math.max(0, Math.ceil(match.timer)) : undefined,
-            fiesta: match.fiesta ? this.fiestaMatchInfo(match, pid, myTeam) : undefined,
-          };
-        }
-      }
-    }
-    const standings: Record<ArenaFormat, ArenaStanding> = {
-      '1v1': this.arenaStanding(meta, '1v1'),
-      '2v2': this.arenaStanding(meta, '2v2'),
-      // Fiesta is unranked party play — it keeps no standing of its own; mirror
-      // 2v2 just to satisfy the bracket record (the Fiesta UI never reads it).
-      'fiesta': this.arenaStanding(meta, '2v2'),
-    };
-    const ladders: Record<ArenaFormat, import('../world_api').ArenaLadderEntry[]> = {
-      '1v1': this.arenaLadder('1v1'),
-      '2v2': this.arenaLadder('2v2'),
-      'fiesta': [],
-    };
-    const format = match?.format ?? queuedFmt;
-    const readoutFormat = format ?? '1v1';
-    const standing = standings[readoutFormat];
-    const playerCount = (q: ArenaQueueUnit[]) => q.reduce((n, u) => n + u.pids.length, 0);
-    const queueSize = format === 'fiesta' ? playerCount(this.arenaQueueFiesta)
-      : format === '2v2' ? playerCount(this.arenaQueue2v2)
-      : format === '1v1' ? this.arenaQueue1v1.length
-      : 0;
-    return {
-      rating: standing.rating,
-      wins: standing.wins,
-      losses: standing.losses,
-      standings,
-      format,
-      queued: queuedFmt !== null,
-      queueSize,
-      match: matchInfo,
-      ladder: ladders[readoutFormat],
-      ladders,
-    };
+    return arenaHelpers.arenaInfoFor(this, pid);
+  }
+
+  fiestaRespawnTime(deaths: number, elapsed: number): number {
+    return arenaHelpers.fiestaRespawnTime(deaths, elapsed);
+  }
+
+  fiestaOpenWave(match: ArenaMatch): void {
+    arenaHelpers.fiestaOpenWave(this, match);
   }
 
   // -------------------------------------------------------------------------
@@ -10359,582 +9114,131 @@ export class Sim {
   // -------------------------------------------------------------------------
 
   tradeRequest(targetPid: number, pid?: number): void {
-    const r = this.resolve(pid);
-    const target = this.players.get(targetPid);
-    const targetE = this.entities.get(targetPid);
-    if (!r || !target || !targetE) return;
-    if (targetPid === r.meta.entityId) return;
-    if (this.trades.has(r.meta.entityId) || this.trades.has(targetPid)) { this.error(r.meta.entityId, 'A trade is already in progress.'); return; }
-    if (dist2d(r.e.pos, targetE.pos) > TRADE_RANGE) { this.error(r.meta.entityId, 'Target is too far away to trade.'); return; }
-    if (this.hasPendingSocialInvite(targetPid)) { this.error(r.meta.entityId, `${target.name} already has a pending invitation.`); return; }
-    this.tradeInvites.set(targetPid, { fromPid: r.meta.entityId, expires: this.time + 30 });
-    this.emit({ type: 'tradeRequest', fromPid: r.meta.entityId, fromName: r.meta.name, pid: targetPid });
-    this.emit({ type: 'log', text: `You have requested to trade with ${target.name}.`, color: '#8df', pid: r.meta.entityId });
+    tradeHelpers.tradeRequest(this, targetPid, pid);
   }
 
   tradeAccept(pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const invite = this.tradeInvites.get(r.meta.entityId);
-    if (!invite || invite.expires < this.time) { this.error(r.meta.entityId, 'The trade request has expired.'); return; }
-    this.tradeInvites.delete(r.meta.entityId);
-    if (!this.players.get(invite.fromPid)) return;
-    if (this.trades.has(invite.fromPid) || this.trades.has(r.meta.entityId)) {
-      this.error(r.meta.entityId, 'That player is already trading.');
-      return;
-    }
-    const session: TradeSession = {
-      a: invite.fromPid, b: r.meta.entityId,
-      offerA: { items: [], copper: 0 }, offerB: { items: [], copper: 0 },
-      acceptedA: false, acceptedB: false,
-    };
-    this.trades.set(session.a, session);
-    this.trades.set(session.b, session);
-    for (const tPid of [session.a, session.b]) {
-      this.emit({ type: 'log', text: 'Trade window opened.', color: '#8df', pid: tPid });
-    }
+    tradeHelpers.tradeAccept(this, pid);
   }
 
   tradeSetOffer(items: InvSlot[], copper: number, pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const session = this.trades.get(r.meta.entityId);
-    if (!session) return;
-    // validate the offer against the player's bags; merge duplicate slots so
-    // the offered total per item is checked, not each slot in isolation
-    const merged = new Map<string, number>();
-    for (const slot of items.slice(0, 6)) {
-      // slots come straight off the wire — reject anything malformed
-      if (!slot || typeof slot.itemId !== 'string' || !Number.isFinite(slot.count)) continue;
-      const count = Math.max(1, Math.floor(slot.count));
-      const def = ITEMS[slot.itemId];
-      if (!def || def.kind === 'quest') continue; // quest items are soulbound-ish
-      merged.set(slot.itemId, (merged.get(slot.itemId) ?? 0) + count);
-    }
-    const cleaned: InvSlot[] = [];
-    for (const [itemId, count] of merged) {
-      if (this.countItem(itemId, r.meta.entityId) < count) continue;
-      cleaned.push({ itemId, count });
-    }
-    const offer = { items: cleaned, copper: Math.max(0, Math.min(Math.floor(copper), r.meta.copper)) };
-    if (session.a === r.meta.entityId) session.offerA = offer;
-    else session.offerB = offer;
-    session.acceptedA = false;
-    session.acceptedB = false;
+    tradeHelpers.tradeSetOffer(this, items, copper, pid);
   }
 
   tradeConfirm(pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const session = this.trades.get(r.meta.entityId);
-    if (!session) return;
-    if (session.a === r.meta.entityId) session.acceptedA = true;
-    else session.acceptedB = true;
-    if (!(session.acceptedA && session.acceptedB)) return;
-
-    const metaA = this.players.get(session.a);
-    const metaB = this.players.get(session.b);
-    if (!metaA || !metaB) { this.tradeCancel(session.a); return; }
-    // final validation before the atomic swap
-    const valid =
-      session.offerA.copper <= metaA.copper &&
-      session.offerB.copper <= metaB.copper &&
-      this.offerCovered(session.offerA.items, session.a) &&
-      this.offerCovered(session.offerB.items, session.b);
-    if (!valid) {
-      for (const tPid of [session.a, session.b]) this.error(tPid, 'Trade failed: items or money no longer available.');
-      this.closeTrade(session);
-      return;
-    }
-    // swap
-    metaA.copper = metaA.copper - session.offerA.copper + session.offerB.copper;
-    metaB.copper = metaB.copper - session.offerB.copper + session.offerA.copper;
-    for (const s of session.offerA.items) {
-      this.removeItem(s.itemId, s.count, session.a);
-      this.addItem(s.itemId, s.count, session.b);
-    }
-    for (const s of session.offerB.items) {
-      this.removeItem(s.itemId, s.count, session.b);
-      this.addItem(s.itemId, s.count, session.a);
-    }
-    for (const tPid of [session.a, session.b]) {
-      this.emit({ type: 'log', text: 'Trade complete.', color: '#8df', pid: tPid });
-      this.emit({ type: 'tradeDone', pid: tPid });
-    }
-    this.closeTrade(session);
+    tradeHelpers.tradeConfirm(this, pid);
   }
 
   tradeCancel(pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const session = this.trades.get(r.meta.entityId);
-    if (!session) return;
-    for (const tPid of [session.a, session.b]) {
-      this.emit({ type: 'log', text: 'Trade cancelled.', color: '#8df', pid: tPid });
-    }
-    this.closeTrade(session);
+    tradeHelpers.tradeCancel(this, pid);
   }
 
-  // true when the player's bags cover the offered totals per item, summing
-  // duplicate slots — a per-slot check would let duplicates each pass alone
-  private offerCovered(items: InvSlot[], pid: number): boolean {
-    const totals = new Map<string, number>();
-    for (const s of items) totals.set(s.itemId, (totals.get(s.itemId) ?? 0) + s.count);
-    for (const [itemId, count] of totals) {
-      if (this.countItem(itemId, pid) < count) return false;
-    }
-    return true;
+  offerCovered(items: InvSlot[], pid: number): boolean {
+    return tradeHelpers.offerCovered(this, items, pid);
   }
 
-  private closeTrade(session: TradeSession): void {
-    this.trades.delete(session.a);
-    this.trades.delete(session.b);
+  closeTrade(session: TradeSession): void {
+    tradeHelpers.closeTrade(this, session);
   }
 
   tradeFor(pid: number): TradeSession | null {
-    return this.trades.get(pid) ?? null;
+    return tradeHelpers.tradeFor(this, pid);
   }
 
-  private updateTradesAndInvites(): void {
-    // expire stale invites
-    for (const map of [this.partyInvites, this.tradeInvites, this.duelInvites]) {
-      for (const [pid, invite] of map) {
-        if (invite.expires < this.time) map.delete(pid);
-      }
-    }
-    // cancel trades when the parties drift apart
-    const seen = new Set<TradeSession>();
-    for (const session of this.trades.values()) {
-      if (seen.has(session)) continue;
-      seen.add(session);
-      const ea = this.entities.get(session.a);
-      const eb = this.entities.get(session.b);
-      if (!ea || !eb || dist2d(ea.pos, eb.pos) > TRADE_RANGE + 4 || ea.dead || eb.dead) {
-        this.tradeCancel(session.a);
-      }
-    }
+  updateTradesAndInvites(): void {
+    tradeHelpers.updateTradesAndInvites(this);
   }
 
   // -------------------------------------------------------------------------
   // The World Market — the Merchant's auction house
   // -------------------------------------------------------------------------
 
-  private merchantEntity(): Entity | null {
-    const e = this.entities.get(this.merchantId);
-    return e && e.kind === 'npc' ? e : null;
+  merchantEntity(): Entity | null {
+    return marketHelpers.merchantEntity(this);
   }
 
-  private nearMerchant(e: Entity): boolean {
-    const m = this.merchantEntity();
-    return !!m && dist2d(e.pos, m.pos) <= MARKET_RANGE;
+  nearMerchant(e: Entity): boolean {
+    return marketHelpers.nearMerchant(this, e);
   }
 
-  private metaByName(name: string): PlayerMeta | null {
-    if (!name) return null;
-    for (const m of this.players.values()) if (m.name === name) return m;
-    return null;
+  metaByName(name: string): PlayerMeta | null {
+    return marketHelpers.metaByName(this, name);
   }
 
-  private collectionFor(key: string): MarketCollection {
-    let c = this.marketCollections.get(key);
-    if (!c) { c = { copper: 0, items: [] }; this.marketCollections.set(key, c); }
-    return c;
+  collectionFor(key: string): MarketCollection {
+    return marketHelpers.collectionFor(this, key);
   }
 
-  // The Merchant always keeps a little stock so the market is never empty —
-  // standing consignments that never expire, never deplete, and pay no one.
-  private seedHouseListings(): void {
-    const stock: { itemId: string; count: number; price: number }[] = [
-      { itemId: 'roasted_boar', count: 5, price: 700 },
-      { itemId: 'spring_water', count: 5, price: 160 },
-      { itemId: 'oiled_boots', count: 1, price: 1900 },
-      { itemId: 'quilted_trousers', count: 1, price: 2400 },
-      { itemId: 'greyjaw_pelt_cloak', count: 1, price: 2900 },
-      // Quartermaster's Consignment — a standing line of practical travel gear.
-      { itemId: 'roadwardens_helm', count: 1, price: 2200 },
-      { itemId: 'wayfarers_hood', count: 1, price: 2000 },
-      { itemId: 'acolytes_circlet', count: 1, price: 2000 },
-      { itemId: 'reinforced_pauldrons', count: 1, price: 2400 },
-      { itemId: 'embroidered_mantle', count: 1, price: 1900 },
-      { itemId: 'sturdy_belt', count: 1, price: 1700 },
-      { itemId: 'silk_sash', count: 1, price: 1700 },
-      { itemId: 'roughspun_gloves', count: 1, price: 1500 },
-      // Crossroads Outfitters — eight pieces kept in standing stock
-      { itemId: 'tradesman_hatchet', count: 1, price: 2300 },
-      { itemId: 'drovers_staff', count: 1, price: 2500 },
-      { itemId: 'caravan_warden_dirk', count: 1, price: 2400 },
-      { itemId: 'outrider_brigandine', count: 1, price: 2600 },
-      { itemId: 'caravan_quilted_vest', count: 1, price: 1800 },
-      { itemId: 'outrider_legguards', count: 1, price: 2100 },
-      { itemId: 'pilgrims_leggings', count: 1, price: 1700 },
-      { itemId: 'outrider_sabatons', count: 1, price: 1900 },
-    ];
-    for (const s of stock) {
-      if (!ITEMS[s.itemId]) continue;
-      this.marketListings.push({
-        id: this.nextListingId++, sellerKey: '', sellerName: 'The Merchant',
-        itemId: s.itemId, count: s.count, price: s.price, expiresAt: Infinity, house: true,
-      });
-    }
+  seedHouseListings(): void {
+    marketHelpers.seedHouseListings(this);
   }
 
-  // List a stack from your bags for sale. The goods are escrowed (pulled from
-  // your bags immediately) and held by the Merchant until bought or reclaimed.
-  // Set the player's session-only World Market browse filter. Purely a
-  // display/query narrowing — no gameplay effect — so it needs no proximity or
-  // liveness gate; the next marketInfoFor snapshot reflects it.
   marketSearch(query: string, pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    r.meta.marketFilter = (query ?? '').slice(0, 40);
+    marketHelpers.marketSearch(this, query, pid);
   }
 
   marketList(itemId: string, count: number, price: number, pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const { meta, e: p } = r;
-    if (p.dead) return;
-    if (!this.nearMerchant(p)) { this.error(meta.entityId, 'You must bring your goods to the Merchant.'); return; }
-    const def = ITEMS[itemId];
-    if (!def) return;
-    if (def.kind === 'quest') { this.error(meta.entityId, 'The Merchant will not broker quest items.'); return; }
-    if (def.noMarketList) { this.error(meta.entityId, 'That item cannot be listed on the World Market.'); return; }
-    if (!Number.isFinite(count)) { this.error(meta.entityId, 'Name how many you wish to sell.'); return; }
-    const want = Math.max(1, Math.floor(count));
-    if (this.countItem(itemId, meta.entityId) < want) { this.error(meta.entityId, 'You do not have that many to sell.'); return; }
-    const ask = Math.floor(price);
-    if (!Number.isFinite(ask) || ask < MARKET_MIN_PRICE) { this.error(meta.entityId, 'Name a price of at least 1 copper.'); return; }
-    if (ask > MARKET_MAX_PRICE) { this.error(meta.entityId, 'That price is beyond what the Merchant will broker.'); return; }
-    const mine = this.marketListings.reduce((n, l) => n + (!l.house && l.sellerKey === meta.name ? 1 : 0), 0);
-    if (mine >= MARKET_MAX_LISTINGS) { this.error(meta.entityId, `You may keep at most ${MARKET_MAX_LISTINGS} goods on the market at once.`); return; }
-    this.removeItem(itemId, want, meta.entityId); // escrow
-    this.marketListings.push({
-      id: this.nextListingId++, sellerKey: meta.name, sellerName: meta.name,
-      itemId, count: want, price: ask, expiresAt: this.time + MARKET_LISTING_DURATION, house: false,
-    });
-    this.emit({ type: 'loot', text: `Listed ${def.name}${want > 1 ? ' x' + want : ''} on the World Market for ${formatMoney(ask)}.`, pid: meta.entityId });
+    marketHelpers.marketList(this, itemId, count, price, pid);
   }
 
-  // Buy a listing outright. Coin leaves the buyer, goods enter their bags, and
-  // the seller's proceeds (less the Merchant's cut) wait in their collection.
   marketBuy(listingId: number, pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const { meta, e: p } = r;
-    if (p.dead) return;
-    if (!this.nearMerchant(p)) { this.error(meta.entityId, 'You are too far from the Merchant.'); return; }
-    const idx = this.marketListings.findIndex((l) => l.id === listingId);
-    if (idx < 0) { this.error(meta.entityId, 'That listing is no longer available.'); return; }
-    const listing = this.marketListings[idx];
-    const def = ITEMS[listing.itemId];
-    if (!def) { this.marketListings.splice(idx, 1); return; }
-    if (!listing.house && listing.sellerKey === meta.name) {
-      this.error(meta.entityId, 'That is your own listing — cancel it to reclaim it.');
-      return;
-    }
-    if (meta.copper < listing.price) { this.error(meta.entityId, 'You cannot afford that.'); return; }
-    meta.copper -= listing.price;
-    this.addItem(listing.itemId, listing.count, meta.entityId);
-    if (!listing.house) {
-      const proceeds = Math.max(0, Math.floor(listing.price * (1 - MARKET_CUT)));
-      this.collectionFor(listing.sellerKey).copper += proceeds;
-      this.marketListings.splice(idx, 1);
-      const sellerMeta = this.metaByName(listing.sellerKey);
-      if (sellerMeta) {
-        this.emit({ type: 'loot', text: `${meta.name} bought your ${def.name} for ${formatMoney(listing.price)} — collect ${formatMoney(proceeds)} from the Merchant.`, pid: sellerMeta.entityId });
-      }
-    }
-    this.emit({ type: 'loot', text: `Bought ${def.name}${listing.count > 1 ? ' x' + listing.count : ''} for ${formatMoney(listing.price)}.`, pid: meta.entityId });
+    marketHelpers.marketBuy(this, listingId, pid);
   }
 
-  // Reclaim your own listing; the escrowed goods go straight back to your bags.
   marketCancel(listingId: number, pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const { meta, e: p } = r;
-    if (!this.nearMerchant(p)) { this.error(meta.entityId, 'You are too far from the Merchant.'); return; }
-    const idx = this.marketListings.findIndex((l) => l.id === listingId);
-    if (idx < 0) return;
-    const listing = this.marketListings[idx];
-    if (listing.house || listing.sellerKey !== meta.name) { this.error(meta.entityId, 'That is not your listing.'); return; }
-    this.marketListings.splice(idx, 1);
-    this.addItem(listing.itemId, listing.count, meta.entityId);
-    const def = ITEMS[listing.itemId];
-    this.emit({ type: 'loot', text: `Reclaimed ${def?.name ?? listing.itemId}${listing.count > 1 ? ' x' + listing.count : ''} from the market.`, pid: meta.entityId });
+    marketHelpers.marketCancel(this, listingId, pid);
   }
 
-  // Take everything waiting for you at the Merchant: sale gold and any items
-  // returned from expired listings.
   marketCollect(pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r) return;
-    const { meta, e: p } = r;
-    if (!this.nearMerchant(p)) { this.error(meta.entityId, 'You are too far from the Merchant.'); return; }
-    const col = this.marketCollections.get(meta.name);
-    if (!col || (col.copper <= 0 && col.items.length === 0)) { this.error(meta.entityId, 'You have nothing to collect.'); return; }
-    if (col.copper > 0) {
-      meta.copper += col.copper;
-      this.emit({ type: 'loot', text: `You collect ${formatMoney(col.copper)} from the Merchant.`, pid: meta.entityId });
-    }
-    for (const s of col.items) this.addItem(s.itemId, s.count, meta.entityId);
-    this.marketCollections.delete(meta.name);
+    marketHelpers.marketCollect(this, pid);
   }
 
-  // Once a second: return expired player listings to their seller's collection.
-  private updateMarket(): void {
-    if (this.tickCount % 20 !== 0) return;
-    for (let i = this.marketListings.length - 1; i >= 0; i--) {
-      const l = this.marketListings[i];
-      if (l.house || this.time < l.expiresAt) continue;
-      this.marketListings.splice(i, 1);
-      this.collectionFor(l.sellerKey).items.push({ itemId: l.itemId, count: l.count });
-      const sellerMeta = this.metaByName(l.sellerKey);
-      if (sellerMeta) {
-        const def = ITEMS[l.itemId];
-        this.emit({ type: 'log', text: `Your market listing of ${def?.name ?? l.itemId} expired and waits at the Merchant.`, color: '#caa472', pid: sellerMeta.entityId });
-      }
-    }
+  updateMarket(): void {
+    marketHelpers.updateMarket(this);
   }
 
   marketInfoFor(pid: number): import('../world_api').MarketInfo | null {
-    const meta = this.players.get(pid);
-    const e = this.entities.get(pid);
-    if (!meta || !e) return null;
-    // the World Market is a place you visit — only stream it while standing by
-    // the Merchant, which also bounds the per-snapshot wire cost
-    if (!this.nearMerchant(e)) return null;
-    // Server-side browse filter: a substring match on item name (and id) lets a
-    // player reach goods past MARKET_WIRE_LIMIT without lifting the wire cap.
-    const filter = meta.marketFilter.trim().toLowerCase();
-    const matched = filter
-      ? this.marketListings.filter((l) => {
-          const name = (ITEMS[l.itemId]?.name ?? l.itemId).toLowerCase();
-          return name.includes(filter) || l.itemId.toLowerCase().includes(filter);
-        })
-      : this.marketListings;
-    const sorted = [...matched].sort((a, b) => {
-      const na = ITEMS[a.itemId]?.name ?? a.itemId;
-      const nb = ITEMS[b.itemId]?.name ?? b.itemId;
-      return na.localeCompare(nb) || a.price - b.price;
-    });
-    // Always wire the seller their own listings first, then fill the rest of the
-    // wire budget with everyone else's. Without this, on a busy shared market a
-    // seller's goods can sort past MARKET_WIRE_LIMIT and never reach them — the
-    // SELL tab would then read "12/12" while only a handful of their listings
-    // are visible. MARKET_MAX_LISTINGS (12) ≪ MARKET_WIRE_LIMIT (120), so a
-    // seller's own goods always fit alongside a healthy slice of the market.
-    const isMine = (l: MarketListing) => !l.house && l.sellerKey === meta.name;
-    const mineSorted = sorted.filter(isMine);
-    const others = sorted.filter((l) => !isMine(l));
-    const wired = [...mineSorted, ...others.slice(0, Math.max(0, MARKET_WIRE_LIMIT - mineSorted.length))];
-    const listings = wired.map((l) => ({
-      id: l.id, sellerName: l.sellerName, itemId: l.itemId, count: l.count,
-      price: l.price, mine: isMine(l), house: l.house,
-    }));
-    const col = this.marketCollections.get(meta.name);
-    const myListingCount = this.marketListings.reduce((n, l) => n + (!l.house && l.sellerKey === meta.name ? 1 : 0), 0);
-    return {
-      listings,
-      totalCount: matched.length,
-      filter: meta.marketFilter,
-      collectionCopper: col?.copper ?? 0,
-      collectionItems: col ? col.items.map((s) => ({ ...s })) : [],
-      cutPct: Math.round(MARKET_CUT * 100),
-      maxListings: MARKET_MAX_LISTINGS,
-      myListingCount,
-    };
+    return marketHelpers.marketInfoFor(this, pid);
   }
 
-  // Persist only player listings + collections; house stock is reseeded each
-  // boot so content edits take effect. secondsLeft survives the time reset.
   serializeMarket(): MarketSave {
-    return {
-      listings: this.marketListings.filter((l) => !l.house).map((l) => ({
-        id: l.id, sellerKey: l.sellerKey, sellerName: l.sellerName, itemId: l.itemId,
-        count: l.count, price: l.price,
-        secondsLeft: Number.isFinite(l.expiresAt) ? Math.max(0, Math.round(l.expiresAt - this.time)) : MARKET_LISTING_DURATION,
-      })),
-      collections: [...this.marketCollections.entries()].map(([key, c]) => ({
-        key, copper: c.copper, items: c.items.map((s) => ({ ...s })),
-      })),
-      nextListingId: this.nextListingId,
-    };
+    return marketHelpers.serializeMarket(this);
   }
 
   loadMarket(save: MarketSave | null | undefined): void {
-    if (!save) return;
-    for (const l of save.listings ?? []) {
-      if (!l || typeof l.itemId !== 'string' || !ITEMS[l.itemId]) continue;
-      this.marketListings.push({
-        id: l.id, sellerKey: String(l.sellerKey ?? ''), sellerName: String(l.sellerName ?? l.sellerKey ?? '?'),
-        itemId: l.itemId, count: Math.max(1, l.count | 0),
-        price: Math.max(MARKET_MIN_PRICE, Math.min(MARKET_MAX_PRICE, Math.floor(l.price) || MARKET_MIN_PRICE)),
-        expiresAt: this.time + (Number.isFinite(l.secondsLeft) ? Math.max(0, l.secondsLeft) : MARKET_LISTING_DURATION),
-        house: false,
-      });
-    }
-    for (const c of save.collections ?? []) {
-      if (!c || typeof c.key !== 'string') continue;
-      this.marketCollections.set(c.key, {
-        copper: Math.max(0, Math.floor(c.copper) || 0),
-        items: (c.items ?? []).filter((s) => s && ITEMS[s.itemId]).map((s) => ({ itemId: s.itemId, count: Math.max(1, s.count | 0) })),
-      });
-    }
-    const maxId = this.marketListings.reduce((m, l) => Math.max(m, l.id + 1), 1);
-    this.nextListingId = Math.max(this.nextListingId, save.nextListingId ?? 1, maxId);
+    marketHelpers.loadMarket(this, save);
   }
 
   // -------------------------------------------------------------------------
   // Dungeons: party-instanced elite content (the Hollow Crypt and friends)
   // -------------------------------------------------------------------------
 
-  private instanceKeyFor(pid: number): string {
-    const party = this.partyOf(pid);
-    return party ? `party:${party.id}` : `solo:${pid}`;
+  instanceKeyFor(pid: number): string {
+    return dungeonHelpers.instanceKeyFor(this, pid);
   }
 
-  private instanceOriginOf(inst: InstanceSlot): { x: number; z: number } {
-    return instanceOrigin(DUNGEONS[inst.dungeonId].index, inst.slot);
+  instanceOriginOf(inst: InstanceSlot): { x: number; z: number } {
+    return dungeonHelpers.instanceOriginOf(this, inst);
   }
 
-  // Walking into a dungeon door teleports you through it (no click needed).
-  // Party members who walk in land in the same instance via instanceKeyFor.
-  private dungeonDoorIds: number[] | null = null;
+  isRaidLocked(meta: PlayerMeta, dungeonId: string): boolean {
+    return dungeonHelpers.isRaidLocked(this, meta, dungeonId);
+  }
 
-  private updateDoorTriggers(p: Entity): void {
-    if (p.kind !== 'player') return;
-    if (p.pos.x > DUNGEON_X_THRESHOLD) {
-      // inside: walking into the exit portal climbs back out
-      for (const inst of this.instances) {
-        if (inst.exitId === null) continue;
-        const exit = this.entities.get(inst.exitId);
-        if (exit && dist2d(p.pos, exit.pos) < DOOR_TRIGGER_RADIUS) {
-          this.leaveDungeon(p.id);
-          return;
-        }
-      }
-    }
-    if (this.dungeonDoorIds === null) {
-      this.dungeonDoorIds = [];
-      for (const e of this.entities.values()) {
-        if (e.templateId === 'dungeon_door') this.dungeonDoorIds.push(e.id);
-      }
-    }
-    for (const doorId of this.dungeonDoorIds) {
-      const door = this.entities.get(doorId);
-      if (door && door.dungeonId && dist2d(p.pos, door.pos) < DOOR_TRIGGER_RADIUS) {
-        this.enterDungeon(door.dungeonId, p.id);
-        return;
-      }
-    }
+  nythraxisInstanceSealed(inst: InstanceSlot): boolean {
+    return dungeonHelpers.nythraxisInstanceSealed(this, inst);
+  }
+
+  updateDoorTriggers(p: Entity): void {
+    dungeonHelpers.updateDoorTriggers(this, p);
   }
 
   enterDungeon(dungeonId: string, pid?: number): void {
-    const r = this.resolve(pid);
-    const dungeon = DUNGEONS[dungeonId];
-    if (!r || !dungeon || r.e.dead) return;
-    const party = this.partyOf(r.meta.entityId);
-    const raidAllowed = RAID_ALLOWED_DUNGEON_IDS.has(dungeonId);
-    const raidRequired = RAID_REQUIRED_DUNGEON_IDS.has(dungeonId);
-    if (party?.raid && !raidAllowed) {
-      this.error(r.meta.entityId, 'Raid groups cannot enter standard dungeons.');
-      return;
-    }
-    if (!party?.raid && raidRequired) {
-      this.error(r.meta.entityId, 'You must convert your party to a raid group first.');
-      return;
-    }
-    if (dungeonId === 'nythraxis_boss_arena' && !this.canEnterNythraxisRaid(r.meta)) {
-      this.error(r.meta.entityId, 'The royal door is sealed to you.');
-      return;
-    }
-    if (dungeonId === 'nythraxis_boss_arena' && this.isRaidLocked(r.meta, dungeonId)) {
-      this.error(r.meta.entityId, 'You are locked to Nythraxis Raid Arena.');
-      return;
-    }
-    if (dungeonId === 'nythraxis_boss_arena') {
-      const engaged = this.instances.find((i) => i.dungeonId === dungeonId && i.partyKey === this.instanceKeyFor(r.meta.entityId));
-      if (engaged && this.nythraxisInstanceSealed(engaged)) {
-        this.error(r.meta.entityId, 'Nythraxis is engaged — the royal door has sealed shut.');
-        return;
-      }
-    }
-    const key = this.instanceKeyFor(r.meta.entityId);
-    let inst = this.instances.find((i) => i.dungeonId === dungeonId && i.partyKey === key);
-    if (!inst) {
-      inst = this.instances.find((i) => i.dungeonId === dungeonId && i.partyKey === null);
-      if (!inst) { this.error(r.meta.entityId, `All instances of ${dungeon.name} are busy. Try again soon.`); return; }
-      this.claimInstance(inst, key);
-    }
-    if (!party || party.members.length < dungeon.suggestedPlayers) {
-      this.emit({ type: 'log', text: `${dungeon.name} is meant for a full party of ${dungeon.suggestedPlayers}. Tread carefully.`, color: '#f96', pid: r.meta.entityId });
-    }
-    const origin = this.instanceOriginOf(inst);
-    const p = r.e;
-    p.pos = this.groundPos(origin.x + dungeon.entry.x, origin.z + dungeon.entry.z);
-    p.prevPos = { ...p.pos };
-    this.rebucket(p);
-    p.facing = 0;
-    p.targetId = null;
-    p.autoAttack = false;
-    inst.emptyFor = 0;
-    this.emit({ type: 'log', text: dungeon.enterText, color: '#b9f', pid: r.meta.entityId });
-  }
-
-  private canEnterNythraxisCrypt(meta: PlayerMeta): boolean {
-    for (const questId of NYTHRAXIS_CRYPT_QUESTS) {
-      const qp = meta.questLog.get(questId);
-      if (qp && (qp.state === 'active' || qp.state === 'ready')) return true;
-      if (meta.questsDone.has(questId)) return true;
-    }
-    return false;
-  }
-
-  private canEnterNythraxisRaid(meta: PlayerMeta): boolean {
-    return meta.questsDone.has('q_nythraxis_bound_guardian');
-  }
-
-  private isRaidLocked(meta: PlayerMeta, dungeonId: string): boolean {
-    const until = meta.raidLockouts.get(dungeonId) ?? 0;
-    if (until <= this.lockoutNowMs()) {
-      meta.raidLockouts.delete(dungeonId);
-      return false;
-    }
-    return true;
-  }
-
-  // The royal door seals once Nythraxis is engaged (pulled, alive, pre-death).
-  // It reopens on his death or a full raid wipe (handled in the encounter loop).
-  private nythraxisInstanceSealed(inst: InstanceSlot): boolean {
-    for (const id of inst.mobIds) {
-      const e = this.entities.get(id);
-      if (e && e.templateId === NYTHRAXIS_BOSS_ID && !e.dead && e.inCombat
-        && e.nythraxis && e.nythraxis.phase !== 'dead') return true;
-    }
-    return false;
+    dungeonHelpers.enterDungeon(this, dungeonId, pid);
   }
 
   leaveDungeon(pid?: number): void {
-    const r = this.resolve(pid);
-    if (!r || r.e.dead) return;
-    const p = r.e;
-    // not inside any instance: nothing to leave (no DUNGEON_LIST[0] fallback —
-    // that silently teleported outdoor callers to the Hollow Crypt door)
-    const dungeon = dungeonAt(p.pos.x);
-    if (!dungeon) return;
-    if (dungeon.id === 'nythraxis_boss_arena') {
-      const inst = this.instances.find((i) => i.dungeonId === dungeon.id && i.partyKey === this.instanceKeyFor(p.id));
-      if (inst && this.nythraxisInstanceSealed(inst)) {
-        this.error(r.meta.entityId, 'The royal door is sealed — Nythraxis must fall first.');
-        return;
-      }
-    }
-    p.pos = this.groundPos(dungeon.doorPos.x, dungeon.doorPos.z - 4);
-    p.prevPos = { ...p.pos };
-    this.rebucket(p);
-    p.targetId = null;
-    p.autoAttack = false;
-    this.emit({ type: 'log', text: dungeon.leaveText, color: '#b9f', pid: r.meta.entityId });
+    dungeonHelpers.leaveDungeon(this, pid);
   }
 
   // Legacy single-dungeon entry points (tests + scripts use these).
@@ -10946,82 +9250,16 @@ export class Sim {
     this.leaveDungeon(pid);
   }
 
-  private claimInstance(inst: InstanceSlot, key: string): void {
-    const dungeon = DUNGEONS[inst.dungeonId];
-    inst.partyKey = key;
-    inst.emptyFor = 0;
-    const origin = this.instanceOriginOf(inst);
-    for (const spawn of dungeon.spawns) {
-      const template = MOBS[spawn.mobId];
-      const level = this.rng.int(template.minLevel, template.maxLevel);
-      const mob = createMob(this.nextId++, template, level, this.groundPos(origin.x + spawn.x, origin.z + spawn.z));
-      mob.facing = Math.PI; // face the entrance
-      mob.prevFacing = mob.facing;
-      this.addEntity(mob);
-      inst.mobIds.push(mob.id);
-    }
-    for (const objDef of dungeon.objects ?? []) {
-      const obj = createGroundObject(this.nextId++, objDef.itemId, objDef.name, this.groundPos(origin.x + objDef.x, origin.z + objDef.z));
-      if (objDef.templateId) {
-        obj.templateId = objDef.templateId;
-        obj.dungeonId = objDef.dungeonId ?? null;
-        obj.objectItemId = null;
-        obj.lootable = true;
-      }
-      this.addEntity(obj);
-      inst.objectIds.push(obj.id);
-    }
-    const exit = createGroundObject(this.nextId++, '', `${dungeon.name} Exit`, this.groundPos(origin.x + dungeon.exitOffset.x, origin.z + dungeon.exitOffset.z));
-    exit.templateId = 'dungeon_exit';
-    exit.dungeonId = dungeon.id;
-    exit.objectItemId = null;
-    exit.lootable = true;
-    this.addEntity(exit);
-    inst.exitId = exit.id;
+  claimInstance(inst: InstanceSlot, key: string): void {
+    dungeonHelpers.claimInstance(this, inst, key);
   }
 
-  private freeInstance(inst: InstanceSlot): void {
-    for (const id of inst.mobIds) {
-      if (!this.entities.has(id)) continue;
-      // drop any player targets on the despawning mob so the delete is clean
-      for (const meta of this.players.values()) {
-        const e = this.entities.get(meta.entityId);
-        if (e?.targetId === id) e.targetId = null;
-        if (e?.comboTargetId === id) { e.comboTargetId = null; e.comboPoints = 0; }
-      }
-      this.dropEntity(id);
-    }
-    for (const id of inst.objectIds) {
-      if (this.entities.has(id)) this.dropEntity(id);
-    }
-    if (inst.exitId !== null) this.dropEntity(inst.exitId);
-    inst.partyKey = null;
-    inst.mobIds = [];
-    inst.objectIds = [];
-    inst.exitId = null;
-    inst.emptyFor = 0;
+  freeInstance(inst: InstanceSlot): void {
+    dungeonHelpers.freeInstance(this, inst);
   }
 
-  private updateInstances(): void {
-    if (this.tickCount % 20 !== 0) return; // once a second
-    for (const inst of this.instances) {
-      if (inst.partyKey === null) continue;
-      const origin = this.instanceOriginOf(inst);
-      let occupied = false;
-      for (const meta of this.players.values()) {
-        const e = this.entities.get(meta.entityId);
-        if (e && Math.abs(e.pos.x - origin.x) < 120 && Math.abs(e.pos.z - origin.z) < 250) {
-          occupied = true;
-          break;
-        }
-      }
-      if (occupied) {
-        inst.emptyFor = 0;
-      } else {
-        inst.emptyFor += 1;
-        if (inst.emptyFor >= INSTANCE_EMPTY_TIMEOUT) this.freeInstance(inst);
-      }
-    }
+  updateInstances(): void {
+    dungeonHelpers.updateInstances(this);
   }
 
   // UI-facing info objects (the same shapes the server sends over the wire)

@@ -146,7 +146,7 @@ describe("locale-aware formatting is centralized", () => {
   it("constructs no ad-hoc Intl.NumberFormat/DateTimeFormat outside the helper modules", () => {
     const offenders: string[] = [];
     for (const f of files) {
-      const rel = path.relative(ROOT, f);
+      const rel = path.relative(ROOT, f).replace(/\\/g, "/");
       if (INTL_ALLOW.includes(rel)) continue;
       const src = readFileSync(f, "utf8");
       const m = src.match(/new Intl\.(NumberFormat|DateTimeFormat)\(/);
